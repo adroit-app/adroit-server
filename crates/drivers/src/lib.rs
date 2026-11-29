@@ -7,6 +7,8 @@
 pub mod approvals;
 pub mod claude;
 pub mod codex;
+mod http;
+pub mod opencode;
 mod output;
 pub mod pi;
 pub mod run;

@@ -452,6 +452,7 @@ async fn structured_sessions() -> Option<Arc<Sessions>> {
         ("codex", "ADROIT_CODEX"),
         ("pi", "ADROIT_PI"),
         ("claude", "ADROIT_CLAUDE"),
+        ("opencode", "ADROIT_OPENCODE"),
     ] {
         if let Some(program) = std::env::var_os(variable).filter(|program| !program.is_empty()) {
             agents.insert(agent.to_string(), PathBuf::from(program));

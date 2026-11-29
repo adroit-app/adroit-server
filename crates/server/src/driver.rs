@@ -1,4 +1,4 @@
-//! `adroit-server driver <codex|pi|claude> --dir <dir> [--model <model>] [--program <agent>] [--first <n>]`:
+//! `adroit-server driver <codex|pi|claude|opencode> --dir <dir> [--model <model>] [--program <agent>] [--first <n>]`:
 //! one session's driver, as the keeper runs it.
 
 pub fn run(args: &[String]) -> i32 {
@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("adroit-server: a driver needs --dir");
         return 2;
     };
-    if !matches!(agent.as_str(), "codex" | "pi" | "claude") {
+    if !matches!(agent.as_str(), "codex" | "pi" | "claude" | "opencode") {
         eprintln!("adroit-server: no driver for {agent} yet");
         return 2;
     }
@@ -50,6 +50,9 @@ pub fn run(args: &[String]) -> i32 {
         let (requests, out) = (tokio::io::stdin(), tokio::io::stdout());
         match agent.as_str() {
             "pi" => adroit_drivers::run::pi(program, dir, model, first, requests, out).await,
+            "opencode" => {
+                adroit_drivers::run::opencode(program, dir, model, first, requests, out).await
+            }
             "claude" => {
                 let approver = std::env::current_exe()?;
                 adroit_drivers::run::claude(

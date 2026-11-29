@@ -381,3 +381,112 @@ impl Agent {
         })
     }
 }
+
+/// Drives OpenCode's server, started as `program serve` in `dir` on a port of
+/// its choosing, with a password of this driver's own, so that no one else on
+/// the machine reaches it.
+pub async fn opencode(
+    program: PathBuf,
+    dir: PathBuf,
+    model: Option<String>,
+    first: u64,
+    requests: impl tokio::io::AsyncRead + Unpin,
+    mut out: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    use base64::Engine as _;
+
+    let password = {
+        let mut bytes = [0u8; 24];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut random| std::io::Read::read_exact(&mut random, &mut bytes))?;
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let mut agent = tokio::process::Command::new(&program)
+        .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
+        .env("OPENCODE_SERVER_PASSWORD", &password)
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut said = BufReader::new(agent.stdout.take().expect("piped")).lines();
+    let address = loop {
+        let Some(line) = said.next_line().await? else {
+            return Err(std::io::Error::other("OpenCode ended before it listened"));
+        };
+        if let Some(url) = line.split("listening on http://").nth(1)
+            && let Ok(address) = url.trim().trim_end_matches('/').parse()
+        {
+            break address;
+        }
+    };
+    let server = crate::http::Server {
+        address,
+        authorization: Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"))
+        )),
+    };
+    let (events, mut told) = mpsc::unbounded_channel::<Value>();
+    let following = {
+        let (server, events) = (server.clone(), events.clone());
+        tokio::spawn(async move { server.events("/event", events).await })
+    };
+    let (mut driver, first_step) = crate::opencode::OpenCode::new(model.as_deref());
+    let mut numbering = Numbering { next: first };
+    let mut requests = Frames::new(BufReader::new(requests));
+    let mut pending = Some(first_step);
+    loop {
+        let step = match pending.take() {
+            Some(step) => step,
+            None => tokio::select! {
+                line = requests.next() => match line {
+                    Ok(Some(line)) => match serde_json::from_str::<SessionRequest>(line.trim_end()) {
+                        Ok(SessionRequest::Stop { id }) => {
+                            write(&mut out, &DriverOutput::Done { id }).await?;
+                            break;
+                        }
+                        Ok(request) => driver.request(request),
+                        Err(error) => Step {
+                            to_agent: Vec::new(),
+                            out: vec![Said::Failed { id: String::new(), error: error.to_string() }],
+                        },
+                    },
+                    _ => break,
+                },
+                Some(message) = told.recv() => driver.message(message),
+                _ = agent.wait() => break,
+            },
+        };
+        for message in step.to_agent {
+            let http = &message["http"];
+            let (server, events) = (server.clone(), events.clone());
+            let call = http["call"].clone();
+            let method = http["method"].as_str().unwrap_or("GET").to_string();
+            let path = http["path"].as_str().unwrap_or("/").to_string();
+            let body = http.get("body").filter(|body| !body.is_null()).cloned();
+            tokio::spawn(async move {
+                let answer = match server.request(&method, &path, body.as_ref()).await {
+                    Ok((status, body)) => serde_json::json!({
+                        "adroit": "response", "call": call, "status": status, "body": body,
+                    }),
+                    Err(error) => serde_json::json!({
+                        "adroit": "response", "call": call, "status": 0, "body": error.to_string(),
+                    }),
+                };
+                let _ = events.send(answer);
+            });
+        }
+        for said in step.out {
+            write(&mut out, &numbering.output(said)).await?;
+        }
+    }
+    following.abort();
+    let _ = agent.start_kill();
+    let _ = agent.wait().await;
+    Ok(())
+}
