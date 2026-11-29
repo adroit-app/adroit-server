@@ -226,10 +226,12 @@ pub async fn relay(
     while let Some(stream) = connection.accept().await {
         let (hosts, sessions) = (hosts.clone(), sessions.clone());
         tokio::spawn(async move {
-            if let Ok(StreamName::Session(id)) = stream.name().parse::<StreamName>()
-                && let Some(sessions) = sessions
-            {
-                return sessions.serve(stream, id).await;
+            match (stream.name().parse::<StreamName>(), sessions) {
+                (Ok(StreamName::Session(id)), Some(sessions)) => {
+                    return sessions.serve(stream, id).await;
+                }
+                (Ok(StreamName::File), _) => return crate::files::serve(stream).await,
+                _ => {}
             }
             let _ = relay_stream(stream, hosts.as_ref()).await;
         });

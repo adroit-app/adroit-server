@@ -20,6 +20,7 @@ pub mod env;
 pub mod environment;
 pub mod execution;
 mod explain;
+pub mod files;
 pub mod gateway;
 mod held;
 mod jobs;

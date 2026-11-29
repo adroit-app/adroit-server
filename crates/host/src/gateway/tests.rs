@@ -103,7 +103,7 @@ async fn a_stream_the_server_does_not_serve_is_reset() {
     let link = connect(read, write, &Identity::generate(), server)
         .await
         .unwrap();
-    let mut stream = link.open("file").unwrap();
+    let mut stream = link.open("session/none").unwrap();
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(10), stream.recv())
             .await

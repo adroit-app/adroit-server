@@ -10,9 +10,9 @@ license = "MIT"
 repository = "https://github.com/adroit-app/adroit-server"
 
 [workspace.dependencies]
-adroit-link = { git = "https://github.com/adroit-app/adroit-link", rev = "fa55f6decdd8898dabb874268e7373055c18958a" }
-adroit-model = { git = "https://github.com/adroit-app/adroit-link", rev = "fa55f6decdd8898dabb874268e7373055c18958a" }
-adroit-protocol = { git = "https://github.com/adroit-app/adroit-link", rev = "fa55f6decdd8898dabb874268e7373055c18958a" }
+adroit-link = { git = "https://github.com/adroit-app/adroit-link", rev = "1e3b6475dd2af7b0da2c253c22ca59447c3240aa" }
+adroit-model = { git = "https://github.com/adroit-app/adroit-link", rev = "1e3b6475dd2af7b0da2c253c22ca59447c3240aa" }
+adroit-protocol = { git = "https://github.com/adroit-app/adroit-link", rev = "1e3b6475dd2af7b0da2c253c22ca59447c3240aa" }
 adroit-agents = { path = "crates/agents", version = "0.0.0" }
 adroit-drivers = { path = "crates/drivers", version = "0.0.0" }
 adroit-host = { path = "crates/host", version = "0.0.0" }
