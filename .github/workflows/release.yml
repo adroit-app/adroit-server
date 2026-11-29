@@ -1,0 +1,44 @@
+name: Release
+
+# Publishing a GitHub Release starts this: write the notes, publish, and the
+# tarballs follow. The tag is the only record of the version: the build
+# stamps it over the placeholder in Cargo.toml first.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+# The tag reaches every step through the environment, so its text is never
+# read as shell.
+env:
+  TAG: ${{ github.event.release.tag_name }}
+
+jobs:
+  package:
+    uses: ./.github/workflows/package.yml
+    with:
+      version: ${{ github.event.release.tag_name }}
+
+  # One job owns the upload, so the checksums are of exactly what is attached.
+  attach:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: for f in *; do sha256sum "$f" > "$f.sha256"; done
+      # `gh release upload` only adds assets, leaving the notes as written;
+      # --clobber keeps a re-run from failing on an asset already there.
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" dist/* --clobber

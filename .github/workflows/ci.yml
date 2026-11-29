@@ -58,3 +58,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: just ci
 
+
+  # The tarballs the release attaches, made the way the release makes them,
+  # with a placeholder version, so a release is never their first run.
+  package:
+    uses: ./.github/workflows/package.yml
