@@ -57,6 +57,12 @@ impl OpenCode {
     /// A session, with `model` as `provider/model` when one is named, and the
     /// request that makes it on the server.
     pub fn new(model: Option<&str>) -> (Self, Step) {
+        Self::resuming(model, None)
+    }
+
+    /// A session going on with OpenCode's session `resume` when one is
+    /// named, else in one made for it.
+    pub fn resuming(model: Option<&str>, resume: Option<String>) -> (Self, Step) {
         let mut opencode = Self {
             model: model
                 .and_then(|model| model.split_once('/'))
@@ -64,14 +70,31 @@ impl OpenCode {
             ..Self::default()
         };
         let mut step = Step::default();
-        let call = opencode.call(
-            Call::CreateSession,
-            "POST",
-            "/session".into(),
-            Some(json!({})),
-        );
-        step.to_agent.push(call);
+        match resume {
+            Some(session) => {
+                step.event(Self::meta(&session));
+                opencode.session = Some(session);
+            }
+            None => {
+                let call = opencode.call(
+                    Call::CreateSession,
+                    "POST",
+                    "/session".into(),
+                    Some(json!({})),
+                );
+                step.to_agent.push(call);
+            }
+        }
         (opencode, step)
+    }
+
+    fn meta(session: &str) -> EventKind {
+        EventKind::Meta {
+            model: None,
+            permission_mode: None,
+            commands: None,
+            conversation: Some(session.into()),
+        }
     }
 
     fn call(&mut self, call: Call, method: &str, path: String, body: Option<Value>) -> Value {
@@ -177,9 +200,9 @@ impl OpenCode {
                     });
                 }
             }
-            SessionRequest::Start { id, .. } | SessionRequest::Stop { id } => {
-                step.out.push(Said::Done { id })
-            }
+            SessionRequest::Start { id, .. }
+            | SessionRequest::Stop { id }
+            | SessionRequest::Tui { id } => step.out.push(Said::Done { id }),
             SessionRequest::Subscribe { .. } => {}
         }
         step
@@ -207,6 +230,7 @@ impl OpenCode {
         match call {
             Call::CreateSession => {
                 if ok && let Some(session) = message["body"]["id"].as_str() {
+                    step.event(Self::meta(session));
                     self.session = Some(session.into());
                     if let Some((request, text)) = self.waiting.pop_front() {
                         self.prompt(step, request, &text);

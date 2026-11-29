@@ -15,7 +15,7 @@ use std::time::Duration;
 use adroit_drivers::DriverOutput;
 use adroit_keeper::{Answer, Attached, Client, Output, Request};
 use adroit_link::{Stream, StreamSender};
-use adroit_protocol::{SessionEvent, SessionReply, SessionRequest};
+use adroit_protocol::{EventKind, SessionEvent, SessionReply, SessionRequest};
 use tokio::sync::{broadcast, mpsc};
 
 /// The prefix of a session driver's id in the keeper.
@@ -33,6 +33,8 @@ const FOLLOW_AGAIN: Duration = Duration::from_millis(500);
 
 struct Log {
     events: Mutex<VecDeque<SessionEvent>>,
+    /// The agent and folder the session's driver was last started with.
+    started: Mutex<Option<(String, String)>>,
     /// Told each event as it is logged.
     told: broadcast::Sender<SessionEvent>,
     /// Where each open stream of the session is sent the answers to requests.
@@ -43,9 +45,42 @@ impl Log {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             events: Mutex::new(VecDeque::new()),
+            started: Mutex::new(None),
             told: broadcast::channel(1024).0,
             answers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The agent's own id for the conversation, as its meta last told it.
+    fn conversation(&self) -> Option<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::Meta {
+                    conversation: Some(conversation),
+                    ..
+                } => Some(conversation.clone()),
+                _ => None,
+            })
+    }
+
+    /// Whether a turn is in flight: one started and not yet ended.
+    fn working(&self) -> bool {
+        let events = self.events.lock().unwrap();
+        events
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::TurnStarted { .. } => Some(true),
+                EventKind::TurnEnded { .. }
+                | EventKind::TurnFailed { .. }
+                | EventKind::TurnInterrupted { .. } => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     /// The number the next event of a new driver goes on from.
@@ -204,13 +239,28 @@ impl Sessions {
                     agent,
                     dir,
                     model,
+                    resume,
                 } => {
-                    let reply = match self.start(&id, &agent, &dir, model.as_deref()).await {
+                    let started = self
+                        .start(&id, &agent, &dir, model.as_deref(), resume)
+                        .await;
+                    let reply = match started {
                         Ok(()) => SessionReply::Done { id: request },
                         Err(error) => SessionReply::Failed {
                             id: request,
                             error: error.to_string(),
                         },
+                    };
+                    let _ = send(&sender, &reply).await;
+                }
+                SessionRequest::Tui { id: request } => {
+                    let reply = match self.tui(&id, &log).await {
+                        Ok((dir, command)) => SessionReply::Tui {
+                            id: request,
+                            dir,
+                            command,
+                        },
+                        Err(error) => SessionReply::Failed { id: request, error },
                     };
                     let _ = send(&sender, &reply).await;
                 }
@@ -248,12 +298,47 @@ impl Sessions {
         }
     }
 
+    /// Stops the idle session `id`'s driver and says how its agent's own TUI
+    /// opens the conversation: the folder, and the command.
+    async fn tui(&self, id: &str, log: &Log) -> Result<(String, Vec<String>), String> {
+        let Some((agent, dir)) = log.started.lock().unwrap().clone() else {
+            return Err(format!("the session {id} was not started on this server"));
+        };
+        if log.working() {
+            return Err("the TUI opens only while the session is idle".into());
+        }
+        let Some(conversation) = log.conversation() else {
+            return Err("the agent has not told its conversation yet".into());
+        };
+        let program = self
+            .agents
+            .get(&agent)
+            .map(|program| program.to_string_lossy().into_owned())
+            .unwrap_or_else(|| agent.clone());
+        let command = match agent.as_str() {
+            "claude" => vec![program, "--resume".into(), conversation],
+            "codex" => vec![program, "resume".into(), conversation],
+            "pi" | "opencode" => vec![program, "--session".into(), conversation],
+            _ => return Err(format!("no TUI is known for {agent}")),
+        };
+        // The TUI and the driver must not drive the conversation at once.
+        let stop = serde_json::json!({ "op": "stop", "id": format!("tui-{id}") });
+        let mut line = stop.to_string().into_bytes();
+        line.push(b'\n');
+        self.keeper
+            .write(&format!("{CHILD}{id}"), &line)
+            .await
+            .map_err(|error| format!("the session does not run: {error}"))?;
+        Ok((dir, command))
+    }
+
     async fn start(
         self: &Arc<Self>,
         id: &str,
         agent: &str,
         dir: &str,
         model: Option<&str>,
+        resume: Option<String>,
     ) -> std::io::Result<()> {
         let _turn = self.starting.lock().await;
         let child = format!("{CHILD}{id}");
@@ -263,7 +348,10 @@ impl Sessions {
         };
         let log = self.log(id);
         match held {
-            Some(held) if held.exited.is_none() => return Ok(()),
+            Some(held) if held.exited.is_none() => {
+                *log.started.lock().unwrap() = Some((agent.into(), dir.into()));
+                return Ok(());
+            }
             // An ended driver's id is taken up by its next start.
             Some(_) => {
                 self.keeper
@@ -283,6 +371,9 @@ impl Sessions {
         if let Some(model) = model {
             args.extend(["--model".to_string(), model.to_string()]);
         }
+        if let Some(conversation) = resume.or_else(|| log.conversation()) {
+            args.extend(["--resume".to_string(), conversation]);
+        }
         if let Some(program) = self.agents.get(agent) {
             args.extend([
                 "--program".to_string(),
@@ -298,6 +389,7 @@ impl Sessions {
                 dir: PathBuf::from(dir),
             })
             .await?;
+        *log.started.lock().unwrap() = Some((agent.into(), dir.into()));
         self.follow(id, log);
         Ok(())
     }

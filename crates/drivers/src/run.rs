@@ -47,13 +47,14 @@ pub async fn codex(
     program: PathBuf,
     dir: PathBuf,
     model: Option<String>,
+    resume: Option<String>,
     first: u64,
     requests: impl tokio::io::AsyncRead + Unpin,
     out: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
     let mut command = tokio::process::Command::new(&program);
     command.arg("app-server");
-    let (codex, step) = Codex::new(dir.to_string_lossy(), model);
+    let (codex, step) = Codex::resuming(dir.to_string_lossy(), model, resume);
     drive(command, dir, codex, step, first, requests, out).await
 }
 
@@ -62,6 +63,7 @@ pub async fn pi(
     program: PathBuf,
     dir: PathBuf,
     model: Option<String>,
+    resume: Option<String>,
     first: u64,
     requests: impl tokio::io::AsyncRead + Unpin,
     out: impl AsyncWrite + Unpin,
@@ -70,6 +72,9 @@ pub async fn pi(
     command.args(["--mode", "rpc"]);
     if let Some(model) = model {
         command.arg("--model").arg(model);
+    }
+    if let Some(session) = resume {
+        command.arg("--session").arg(session);
     }
     let (pi, step) = Pi::new();
     drive(command, dir, pi, step, first, requests, out).await
@@ -181,6 +186,8 @@ pub struct ClaudeSession {
     pub model: Option<String>,
     /// The permission mode it runs in; the user's settings decide without one.
     pub permission_mode: Option<String>,
+    /// Claude Code's conversation to go on with.
+    pub resume: Option<String>,
     /// The number the session's log goes on from.
     pub first: u64,
     /// The program whose `approvals <socket>` serves the permission prompt
@@ -203,6 +210,7 @@ pub async fn claude(
         dir,
         model,
         permission_mode,
+        resume,
         first,
         approver,
     } = session;
@@ -226,7 +234,7 @@ pub async fn claude(
         .to_string(),
     )?;
 
-    let mut driver = crate::claude::Claude::new();
+    let mut driver = crate::claude::Claude::resuming(resume);
     let mut numbering = Numbering { next: first };
     let mut requests = Frames::new(BufReader::new(requests));
     let mut agent: Option<Agent> = None;
@@ -389,6 +397,7 @@ pub async fn opencode(
     program: PathBuf,
     dir: PathBuf,
     model: Option<String>,
+    resume: Option<String>,
     first: u64,
     requests: impl tokio::io::AsyncRead + Unpin,
     mut out: impl AsyncWrite + Unpin,
@@ -436,7 +445,7 @@ pub async fn opencode(
         let (server, events) = (server.clone(), events.clone());
         tokio::spawn(async move { server.events("/event", events).await })
     };
-    let (mut driver, first_step) = crate::opencode::OpenCode::new(model.as_deref());
+    let (mut driver, first_step) = crate::opencode::OpenCode::resuming(model.as_deref(), resume);
     let mut numbering = Numbering { next: first };
     let mut requests = Frames::new(BufReader::new(requests));
     let mut pending = Some(first_step);

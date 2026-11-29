@@ -1,4 +1,4 @@
-//! `adroit-server driver <codex|pi|claude|opencode> --dir <dir> [--model <model>] [--program <agent>] [--first <n>]`:
+//! `adroit-server driver <codex|pi|claude|opencode> --dir <dir> [--model <model>] [--program <agent>] [--first <n>] [--resume <conversation>]`:
 //! one session's driver, as the keeper runs it.
 
 pub fn run(args: &[String]) -> i32 {
@@ -10,6 +10,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut model = None;
     let mut first = 1;
     let mut permission_mode = None;
+    let mut resume = None;
     let mut program = std::path::PathBuf::from(agent.as_str());
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
@@ -18,6 +19,7 @@ pub fn run(args: &[String]) -> i32 {
             ("--model", Some(value)) => model = Some(value.clone()),
             ("--program", Some(value)) => program = value.into(),
             ("--permission-mode", Some(value)) => permission_mode = Some(value.clone()),
+            ("--resume", Some(value)) => resume = Some(value.clone()),
             ("--first", Some(value)) => match value.parse() {
                 Ok(value) => first = value,
                 Err(_) => {
@@ -49,9 +51,12 @@ pub fn run(args: &[String]) -> i32 {
     let driven = runtime.block_on(async {
         let (requests, out) = (tokio::io::stdin(), tokio::io::stdout());
         match agent.as_str() {
-            "pi" => adroit_drivers::run::pi(program, dir, model, first, requests, out).await,
+            "pi" => {
+                adroit_drivers::run::pi(program, dir, model, resume, first, requests, out).await
+            }
             "opencode" => {
-                adroit_drivers::run::opencode(program, dir, model, first, requests, out).await
+                adroit_drivers::run::opencode(program, dir, model, resume, first, requests, out)
+                    .await
             }
             "claude" => {
                 let approver = std::env::current_exe()?;
@@ -61,6 +66,7 @@ pub fn run(args: &[String]) -> i32 {
                         dir,
                         model,
                         permission_mode,
+                        resume,
                         first,
                         approver,
                     },
@@ -69,7 +75,9 @@ pub fn run(args: &[String]) -> i32 {
                 )
                 .await
             }
-            _ => adroit_drivers::run::codex(program, dir, model, first, requests, out).await,
+            _ => {
+                adroit_drivers::run::codex(program, dir, model, resume, first, requests, out).await
+            }
         }
     });
     match driven {

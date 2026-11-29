@@ -112,9 +112,9 @@ impl Pi {
                     error: format!("no ask {ask} is open"),
                 }),
             },
-            SessionRequest::Start { id, .. } | SessionRequest::Stop { id } => {
-                step.out.push(Said::Done { id })
-            }
+            SessionRequest::Start { id, .. }
+            | SessionRequest::Stop { id }
+            | SessionRequest::Tui { id } => step.out.push(Said::Done { id }),
             SessionRequest::Subscribe { .. } => {}
         }
         step
@@ -131,6 +131,7 @@ impl Pi {
                     .map(|(provider, id)| format!("{provider}/{id}")),
                 permission_mode: None,
                 commands: None,
+                conversation: message["data"]["sessionId"].as_str().map(str::to_string),
             });
             return;
         }

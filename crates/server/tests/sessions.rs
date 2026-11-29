@@ -154,7 +154,36 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
         )
         .await;
         let events = turn(&mut session).await;
-        ask(&session, serde_json::json!({ "op": "stop", "id": "r3" })).await;
+        // The agent's own TUI resumes the conversation the driver told.
+        let dir = root.to_string_lossy();
+        ask(
+            &session,
+            serde_json::json!({ "op": "start", "id": "r3", "agent": "codex", "dir": dir }),
+        )
+        .await;
+        assert_eq!(
+            reply(&mut session).await,
+            SessionReply::Done { id: "r3".into() }
+        );
+        ask(&session, serde_json::json!({ "op": "tui", "id": "r4" })).await;
+        let tui = loop {
+            match reply(&mut session).await {
+                SessionReply::Event(_) => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(
+            tui,
+            SessionReply::Tui {
+                id: "r4".into(),
+                dir: dir.to_string(),
+                command: vec![
+                    codex.to_string_lossy().into_owned(),
+                    "resume".into(),
+                    "th".into()
+                ],
+            }
+        );
         events
     });
     assert_eq!(again, first);

@@ -34,6 +34,7 @@ async fn a_prompt_runs_a_turn_whose_events_come_out_one_per_line() {
         program,
         dir.path().to_path_buf(),
         None,
+        None,
         1,
         driver_in,
         driver_out,

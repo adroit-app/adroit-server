@@ -43,6 +43,7 @@ fn a_session_initializes_the_app_server_then_starts_its_thread_in_its_folder() {
             model: Some("gpt-5.5".into()),
             permission_mode: Some("on-request".into()),
             commands: None,
+            conversation: Some("th".into()),
         }]
     );
 }
@@ -350,4 +351,18 @@ fn a_turn_that_does_not_start_lets_the_next_prompt_go() {
     }));
     assert_eq!(refused.to_agent[0]["method"], "turn/start");
     assert_eq!(refused.to_agent[0]["params"]["input"][0]["text"], "second");
+}
+
+#[test]
+fn a_session_resuming_a_thread_resumes_it_instead_of_starting_one() {
+    let (mut codex, first) = Codex::resuming("/work", None, Some("th-old".into()));
+    let step = codex.message(json!({ "id": first.to_agent[0]["id"], "result": {} }));
+    assert_eq!(step.to_agent[1]["method"], "thread/resume");
+    assert_eq!(step.to_agent[1]["params"]["threadId"], "th-old");
+    let resumed = codex.message(
+        json!({ "id": step.to_agent[1]["id"], "result": { "thread": { "id": "th-old" } } }),
+    );
+    assert!(
+        matches!(&events(&resumed)[0], EventKind::Meta { conversation: Some(c), .. } if c == "th-old")
+    );
 }

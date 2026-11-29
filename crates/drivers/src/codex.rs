@@ -33,6 +33,8 @@ enum Call {
 pub struct Codex {
     dir: String,
     model: Option<String>,
+    /// The thread a start goes on with, instead of starting one.
+    resume: Option<String>,
     thread: Option<String>,
     turn: Option<String>,
     next: u64,
@@ -55,9 +57,19 @@ pub struct Codex {
 impl Codex {
     /// A session in `dir`, and the first message to send the app server.
     pub fn new(dir: impl Into<String>, model: Option<String>) -> (Self, Step) {
+        Self::resuming(dir, model, None)
+    }
+
+    /// A session going on with the thread `resume` when one is named.
+    pub fn resuming(
+        dir: impl Into<String>,
+        model: Option<String>,
+        resume: Option<String>,
+    ) -> (Self, Step) {
         let mut codex = Self {
             dir: dir.into(),
             model,
+            resume,
             thread: None,
             turn: None,
             next: 0,
@@ -195,7 +207,9 @@ impl Codex {
                     error: format!("no ask {ask} is open"),
                 }),
             },
-            SessionRequest::Start { id, .. } | SessionRequest::Stop { id } => {
+            SessionRequest::Start { id, .. }
+            | SessionRequest::Stop { id }
+            | SessionRequest::Tui { id } => {
                 step.out.push(Said::Done { id });
             }
             SessionRequest::Subscribe { .. } => {}
@@ -240,7 +254,13 @@ impl Codex {
                 if let Some(model) = &self.model {
                     params["model"] = json!(model);
                 }
-                let call = self.call(Call::ThreadStart, "thread/start", params);
+                let call = match self.resume.clone() {
+                    Some(thread) => {
+                        params["threadId"] = json!(thread);
+                        self.call(Call::ThreadStart, "thread/resume", params)
+                    }
+                    None => self.call(Call::ThreadStart, "thread/start", params),
+                };
                 step.to_agent.push(call);
             }
             Call::ThreadStart => {
@@ -264,6 +284,7 @@ impl Codex {
                     model: result["model"].as_str().map(str::to_string),
                     permission_mode: result["approvalPolicy"].as_str().map(str::to_string),
                     commands: None,
+                    conversation: self.thread.clone(),
                 });
                 if let Some((request, text)) = self.waiting.pop_front() {
                     self.start_turn(step, request, &text);

@@ -231,3 +231,21 @@ fn a_session_the_server_would_not_make_fails_the_prompts_waiting() {
     ));
     assert!(failed.out.iter().any(|said| matches!(said, Said::Failed { id, error } if id == "r" && error.contains("no provider"))));
 }
+
+#[test]
+fn a_session_resuming_an_opencode_session_makes_none_and_tells_it() {
+    let (mut opencode, first) = OpenCode::resuming(None, Some("ses_old".into()));
+    assert!(first.to_agent.is_empty());
+    assert!(
+        matches!(&events(&first)[0], EventKind::Meta { conversation: Some(c), .. } if c == "ses_old")
+    );
+    let sent = opencode.request(SessionRequest::Prompt {
+        id: "r".into(),
+        text: "again".into(),
+        delivery: None,
+    });
+    assert_eq!(
+        sent.to_agent[0]["http"]["path"],
+        "/session/ses_old/prompt_async"
+    );
+}

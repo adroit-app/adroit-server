@@ -37,6 +37,14 @@ impl Claude {
         Self::default()
     }
 
+    /// A session going on with Claude Code's conversation `session`.
+    pub fn resuming(session: Option<String>) -> Self {
+        Self {
+            session,
+            ..Self::default()
+        }
+    }
+
     fn user_message(text: &str) -> Value {
         json!({
             "type": "user",
@@ -114,9 +122,9 @@ impl Claude {
                     });
                 }
             }
-            SessionRequest::Start { id, .. } | SessionRequest::Stop { id } => {
-                step.out.push(Said::Done { id })
-            }
+            SessionRequest::Start { id, .. }
+            | SessionRequest::Stop { id }
+            | SessionRequest::Tui { id } => step.out.push(Said::Done { id }),
             SessionRequest::Subscribe { .. } => {}
         }
         step
@@ -180,6 +188,7 @@ impl Claude {
                             .filter_map(|command| command.as_str().map(str::to_string))
                             .collect()
                     }),
+                    conversation: self.session.clone(),
                 });
             }
             Some("stream_event") => self.stream(step, &message["event"]),

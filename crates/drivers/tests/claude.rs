@@ -36,6 +36,7 @@ async fn a_prompt_starts_claude_code_headless_and_its_turn_comes_out() {
             dir: dir.path().to_path_buf(),
             model: Some("opus".into()),
             permission_mode: Some("default".into()),
+            resume: None,
             first: 1,
             approver: "/bin/true".into(),
         },

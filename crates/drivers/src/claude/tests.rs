@@ -133,3 +133,15 @@ fn an_interrupt_signals_claude_code_and_its_end_resends_what_was_queued() {
         "second"
     );
 }
+
+#[test]
+fn claude_code_s_session_is_told_as_the_conversation() {
+    let mut claude = Claude::resuming(Some("s-old".into()));
+    assert_eq!(claude.session.as_deref(), Some("s-old"));
+    let told = claude.message(
+        json!({ "type": "system", "subtype": "init", "session_id": "s-old", "model": "m" }),
+    );
+    assert!(
+        matches!(&events(&told)[0], EventKind::Meta { conversation: Some(c), .. } if c == "s-old")
+    );
+}
