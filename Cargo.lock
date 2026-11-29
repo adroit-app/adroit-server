@@ -28,6 +28,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "adroit-drivers"
+version = "0.0.0"
+dependencies = [
+ "adroit-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "adroit-host"
 version = "0.0.0"
 dependencies = [
@@ -77,7 +88,7 @@ dependencies = [
 [[package]]
 name = "adroit-link"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=9503f37c3e1f01ce6074edd1db559a7cf1bcd264#9503f37c3e1f01ce6074edd1db559a7cf1bcd264"
+source = "git+https://github.com/adroit-app/adroit-link?rev=fa55f6decdd8898dabb874268e7373055c18958a#fa55f6decdd8898dabb874268e7373055c18958a"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -100,7 +111,7 @@ dependencies = [
 [[package]]
 name = "adroit-model"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=9503f37c3e1f01ce6074edd1db559a7cf1bcd264#9503f37c3e1f01ce6074edd1db559a7cf1bcd264"
+source = "git+https://github.com/adroit-app/adroit-link?rev=fa55f6decdd8898dabb874268e7373055c18958a#fa55f6decdd8898dabb874268e7373055c18958a"
 dependencies = [
  "schemars",
  "serde",
@@ -113,7 +124,7 @@ dependencies = [
 [[package]]
 name = "adroit-protocol"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=9503f37c3e1f01ce6074edd1db559a7cf1bcd264#9503f37c3e1f01ce6074edd1db559a7cf1bcd264"
+source = "git+https://github.com/adroit-app/adroit-link?rev=fa55f6decdd8898dabb874268e7373055c18958a#fa55f6decdd8898dabb874268e7373055c18958a"
 dependencies = [
  "adroit-model",
  "schemars",
@@ -130,6 +141,7 @@ name = "adroit-server"
 version = "0.0.0"
 dependencies = [
  "adroit-agents",
+ "adroit-drivers",
  "adroit-host",
  "adroit-keeper",
  "adroit-link",

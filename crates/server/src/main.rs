@@ -1,3 +1,4 @@
+mod driver;
 mod keeper;
 mod log;
 
@@ -8,6 +9,9 @@ fn main() {
     // outlives every server that asks it.
     if args.first().is_some_and(|arg| arg == "keeper") {
         std::process::exit(keeper::run(&args[1..]));
+    }
+    if args.first().is_some_and(|arg| arg == "driver") {
+        std::process::exit(driver::run(&args[1..]));
     }
     if args.first().is_some_and(|arg| arg == "__startup_lease") {
         std::process::exit(adroit_host::startup_lease(&args[1..]));

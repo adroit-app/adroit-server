@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 adroit-agents.workspace = true
+adroit-drivers.workspace = true
 adroit-host.workspace = true
 adroit-keeper.workspace = true
 tokio.workspace = true

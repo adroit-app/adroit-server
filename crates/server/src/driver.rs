@@ -1,0 +1,61 @@
+//! `adroit-server driver codex --dir <dir> [--model <model>] [--program <codex>]`:
+//! one session's driver, as the keeper runs it.
+
+pub fn run(args: &[String]) -> i32 {
+    let Some((agent, rest)) = args.split_first() else {
+        eprintln!("usage: adroit-server driver codex --dir <dir> [--model <model>]");
+        return 2;
+    };
+    let mut dir = None;
+    let mut model = None;
+    let mut first = 1;
+    let mut program = std::path::PathBuf::from("codex");
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match (arg.as_str(), rest.next()) {
+            ("--dir", Some(value)) => dir = Some(std::path::PathBuf::from(value)),
+            ("--model", Some(value)) => model = Some(value.clone()),
+            ("--program", Some(value)) => program = value.into(),
+            ("--first", Some(value)) => match value.parse() {
+                Ok(value) => first = value,
+                Err(_) => {
+                    eprintln!("adroit-server: --first takes a number");
+                    return 2;
+                }
+            },
+            _ => {
+                eprintln!("adroit-server: unknown driver option {arg}");
+                return 2;
+            }
+        }
+    }
+    let Some(dir) = dir else {
+        eprintln!("adroit-server: a driver needs --dir");
+        return 2;
+    };
+    if agent != "codex" {
+        eprintln!("adroit-server: no driver for {agent} yet");
+        return 2;
+    }
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("adroit-server: {error}");
+            return 1;
+        }
+    };
+    match runtime.block_on(adroit_drivers::run::codex(
+        program,
+        dir,
+        model,
+        first,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("adroit-server: {error}");
+            1
+        }
+    }
+}
