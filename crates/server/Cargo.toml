@@ -1,0 +1,23 @@
+[package]
+name = "adroit-server"
+description = "Adroit Server: runs where the agents run — the work host, the terminal host and the agents' MCP — and serves Adroit's clients over Adroit Link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+adroit-agents.workspace = true
+adroit-host.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+adroit-link.workspace = true
+adroit-sys.workspace = true
+adroit-model.workspace = true
+adroit-protocol.workspace = true
+adroit-term.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
