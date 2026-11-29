@@ -1,8 +1,14 @@
+mod keeper;
 mod log;
 
 fn main() {
     log::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Ahead of settling the instance: the keeper is told its socket, and
+    // outlives every server that asks it.
+    if args.first().is_some_and(|arg| arg == "keeper") {
+        std::process::exit(keeper::run(&args[1..]));
+    }
     if args.first().is_some_and(|arg| arg == "__startup_lease") {
         std::process::exit(adroit_host::startup_lease(&args[1..]));
     }

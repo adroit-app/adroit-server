@@ -1,0 +1,18 @@
+[package]
+name = "adroit-keeper"
+description = "The keeper: holds the children the server starts, their stdin and their output by offset, so that replacing the server ends none of them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+base64.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

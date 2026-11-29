@@ -32,6 +32,7 @@ name = "adroit-host"
 version = "0.0.0"
 dependencies = [
  "adroit-agents",
+ "adroit-keeper",
  "adroit-link",
  "adroit-model",
  "adroit-protocol",
@@ -59,6 +60,18 @@ dependencies = [
  "trash",
  "windows-sys 0.61.2",
  "wuff",
+]
+
+[[package]]
+name = "adroit-keeper"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -118,6 +131,7 @@ version = "0.0.0"
 dependencies = [
  "adroit-agents",
  "adroit-host",
+ "adroit-keeper",
  "adroit-link",
  "adroit-model",
  "adroit-protocol",

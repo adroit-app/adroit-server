@@ -21,6 +21,7 @@ pub mod environment;
 pub mod execution;
 mod explain;
 pub mod gateway;
+pub mod keeping;
 mod held;
 mod jobs;
 pub mod kept;
