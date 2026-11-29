@@ -9,6 +9,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut dir = None;
     let mut model = None;
     let mut first = 1;
+    let mut permission_mode = None;
     let mut program = std::path::PathBuf::from(agent.as_str());
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
@@ -16,6 +17,7 @@ pub fn run(args: &[String]) -> i32 {
             ("--dir", Some(value)) => dir = Some(std::path::PathBuf::from(value)),
             ("--model", Some(value)) => model = Some(value.clone()),
             ("--program", Some(value)) => program = value.into(),
+            ("--permission-mode", Some(value)) => permission_mode = Some(value.clone()),
             ("--first", Some(value)) => match value.parse() {
                 Ok(value) => first = value,
                 Err(_) => {
@@ -50,8 +52,19 @@ pub fn run(args: &[String]) -> i32 {
             "pi" => adroit_drivers::run::pi(program, dir, model, first, requests, out).await,
             "claude" => {
                 let approver = std::env::current_exe()?;
-                adroit_drivers::run::claude(program, dir, model, first, approver, requests, out)
-                    .await
+                adroit_drivers::run::claude(
+                    adroit_drivers::run::ClaudeSession {
+                        program,
+                        dir,
+                        model,
+                        permission_mode,
+                        first,
+                        approver,
+                    },
+                    requests,
+                    out,
+                )
+                .await
             }
             _ => adroit_drivers::run::codex(program, dir, model, first, requests, out).await,
         }

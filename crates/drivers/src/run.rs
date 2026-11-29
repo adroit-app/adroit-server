@@ -173,20 +173,39 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// How a Claude Code session is driven.
+pub struct ClaudeSession {
+    /// The user's own `claude`.
+    pub program: PathBuf,
+    pub dir: PathBuf,
+    pub model: Option<String>,
+    /// The permission mode it runs in; the user's settings decide without one.
+    pub permission_mode: Option<String>,
+    /// The number the session's log goes on from.
+    pub first: u64,
+    /// The program whose `approvals <socket>` serves the permission prompt
+    /// tool.
+    pub approver: PathBuf,
+}
+
 /// Drives Claude Code headless: `program -p` with stream-json, in `dir`,
 /// started when a prompt comes and resumed by its session id when it ended.
 /// Its approvals are asked through `approver approvals <socket>`, the MCP
 /// server [`crate::approvals`] serves, run as Claude Code's permission prompt
 /// tool.
 pub async fn claude(
-    program: PathBuf,
-    dir: PathBuf,
-    model: Option<String>,
-    first: u64,
-    approver: PathBuf,
+    session: ClaudeSession,
     requests: impl tokio::io::AsyncRead + Unpin,
     mut out: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
+    let ClaudeSession {
+        program,
+        dir,
+        model,
+        permission_mode,
+        first,
+        approver,
+    } = session;
     use std::collections::HashMap;
     use tokio::net::UnixListener;
 
@@ -285,6 +304,7 @@ pub async fn claude(
                             &program,
                             &dir,
                             model.as_deref(),
+                            permission_mode.as_deref(),
                             driver.session.as_deref(),
                             &config,
                         )?);
@@ -321,6 +341,7 @@ impl Agent {
         program: &std::path::Path,
         dir: &std::path::Path,
         model: Option<&str>,
+        permission_mode: Option<&str>,
         session: Option<&str>,
         config: &std::path::Path,
     ) -> std::io::Result<Self> {
@@ -339,6 +360,9 @@ impl Agent {
             .args(["--permission-prompt-tool", crate::approvals::TOOL]);
         if let Some(model) = model {
             command.arg("--model").arg(model);
+        }
+        if let Some(mode) = permission_mode {
+            command.arg("--permission-mode").arg(mode);
         }
         if let Some(session) = session {
             command.arg("--resume").arg(session);

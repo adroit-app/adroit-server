@@ -31,11 +31,14 @@ async fn a_prompt_starts_claude_code_headless_and_its_turn_comes_out() {
     let (mut requests, driver_in) = tokio::io::duplex(1 << 16);
     let (driver_out, out) = tokio::io::duplex(1 << 16);
     let driving = tokio::spawn(adroit_drivers::run::claude(
-        program,
-        dir.path().to_path_buf(),
-        Some("opus".into()),
-        1,
-        "/bin/true".into(),
+        adroit_drivers::run::ClaudeSession {
+            program,
+            dir: dir.path().to_path_buf(),
+            model: Some("opus".into()),
+            permission_mode: Some("default".into()),
+            first: 1,
+            approver: "/bin/true".into(),
+        },
         driver_in,
         driver_out,
     ));
@@ -68,6 +71,7 @@ async fn a_prompt_starts_claude_code_headless_and_its_turn_comes_out() {
         "--output-format stream-json",
         "--permission-prompt-tool mcp__adroit__approve",
         "--model opus",
+        "--permission-mode default",
     ] {
         assert!(args.contains(flag), "{flag} in {args}");
     }
