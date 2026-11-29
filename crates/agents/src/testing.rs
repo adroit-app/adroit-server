@@ -11,8 +11,25 @@ use crate::Started;
 pub fn program(name: &str, body: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join(name);
-    write_program(&program, &format!("#!/bin/sh\n{body}\n"));
+    write_program(
+        &program,
+        &format!("#!/bin/sh\n[ \"$ADROIT_TEST_WARMING\" = 1 ] && exit 0\n{body}\n"),
+    );
     adroit_sys::fs::set_mode(&program, 0o755).unwrap();
+    // Run once, doing nothing, before a test times it: the first launch of
+    // a file the machine has not run before can take seconds on macOS, which
+    // scans it, more so while the other tests start programs of their own.
+    #[cfg(unix)]
+    {
+        let warmed = std::process::Command::new(&program)
+            .env("ADROIT_TEST_WARMING", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(warmed.success());
+    }
     (dir, program)
 }
 
