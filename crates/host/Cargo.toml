@@ -11,6 +11,7 @@ publish = false
 tracing.workspace = true
 adroit-sys.workspace = true
 adroit-agents.workspace = true
+adroit-drivers.workspace = true
 adroit-keeper.workspace = true
 adroit-model.workspace = true
 adroit-link.workspace = true

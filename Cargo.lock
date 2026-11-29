@@ -43,6 +43,7 @@ name = "adroit-host"
 version = "0.0.0"
 dependencies = [
  "adroit-agents",
+ "adroit-drivers",
  "adroit-keeper",
  "adroit-link",
  "adroit-model",
@@ -149,6 +150,7 @@ dependencies = [
  "adroit-protocol",
  "adroit-sys",
  "adroit-term",
+ "libc",
  "serde_json",
  "tempfile",
  "tokio",

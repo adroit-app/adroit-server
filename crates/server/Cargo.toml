@@ -12,10 +12,12 @@ adroit-drivers.workspace = true
 adroit-host.workspace = true
 adroit-keeper.workspace = true
 tokio.workspace = true
+libc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+adroit-keeper.workspace = true
 adroit-link.workspace = true
 adroit-sys.workspace = true
 adroit-model.workspace = true

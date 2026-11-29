@@ -43,9 +43,14 @@ async fn endpoint(dir: &Path, listen: &[std::net::SocketAddr]) -> Running {
     };
     echo(&hosts.work, b"work:");
     echo(&hosts.terminal, b"terminal:");
-    start(&Files::in_dir(&dir.join("state")), listen, Arc::new(hosts))
-        .await
-        .unwrap()
+    start(
+        &Files::in_dir(&dir.join("state")),
+        listen,
+        Arc::new(hosts),
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 async fn said(stream: Stream, what: &[u8]) -> Vec<u8> {

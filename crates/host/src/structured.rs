@@ -1,0 +1,396 @@
+//! Sessions driven through their agents' own protocols, as clients reach
+//! them on `session/<id>` streams.
+//!
+//! Each session's driver is a child of the keeper, under `session-<id>`, and
+//! numbers its events itself. What the driver writes is followed from the
+//! keeper into the session's log; a server that starts again follows each
+//! driver from the start of what the keeper holds, and so rebuilds the logs
+//! with the numbers they had.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use adroit_drivers::DriverOutput;
+use adroit_keeper::{Answer, Attached, Client, Output, Request};
+use adroit_link::{Stream, StreamSender};
+use adroit_protocol::{SessionEvent, SessionReply, SessionRequest};
+use tokio::sync::{broadcast, mpsc};
+
+/// The prefix of a session driver's id in the keeper.
+const CHILD: &str = "session-";
+
+/// The longest line a driver writes.
+const MAX_LINE: usize = 16 << 20;
+
+/// The events a session's log holds; older ones are let go of, and a client
+/// that asks for them is told where the log starts.
+pub const KEPT_EVENTS: usize = 20_000;
+
+/// How long a follower waits before attaching to its driver again.
+const FOLLOW_AGAIN: Duration = Duration::from_millis(500);
+
+struct Log {
+    events: Mutex<VecDeque<SessionEvent>>,
+    /// Told each event as it is logged.
+    told: broadcast::Sender<SessionEvent>,
+    /// Where each open stream of the session is sent the answers to requests.
+    answers: Mutex<Vec<mpsc::UnboundedSender<SessionReply>>>,
+}
+
+impl Log {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(VecDeque::new()),
+            told: broadcast::channel(1024).0,
+            answers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The number the next event of a new driver goes on from.
+    fn next_seq(&self) -> u64 {
+        self.events
+            .lock()
+            .unwrap()
+            .back()
+            .map_or(1, |event| event.seq + 1)
+    }
+
+    fn push(&self, event: SessionEvent) {
+        let mut events = self.events.lock().unwrap();
+        // A driver followed again repeats what was logged already.
+        if events.back().is_some_and(|last| last.seq >= event.seq) {
+            return;
+        }
+        events.push_back(event.clone());
+        while events.len() > KEPT_EVENTS {
+            events.pop_front();
+        }
+        drop(events);
+        let _ = self.told.send(event);
+    }
+
+    fn answer(&self, reply: SessionReply) {
+        self.answers
+            .lock()
+            .unwrap()
+            .retain(|stream| stream.send(reply.clone()).is_ok());
+    }
+
+    /// The events from `from` on, and the first number held when `from` was
+    /// let go of.
+    fn from(&self, from: u64) -> (Option<u64>, Vec<SessionEvent>) {
+        let events = self.events.lock().unwrap();
+        let first = events.front().map(|event| event.seq);
+        let truncated = first.filter(|first| from < *first);
+        let held = events
+            .iter()
+            .filter(|event| event.seq >= from)
+            .cloned()
+            .collect();
+        (truncated, held)
+    }
+}
+
+/// The sessions a server drives, and how it starts their drivers.
+pub struct Sessions {
+    keeper: Client,
+    /// The program a driver is `driver <agent> …` of.
+    program: PathBuf,
+    /// The agents' own programs a driver is told to start, by agent.
+    agents: HashMap<String, PathBuf>,
+    logs: Mutex<HashMap<String, Arc<Log>>>,
+    /// Starts go one at a time, so two clients starting one session start
+    /// one driver.
+    starting: tokio::sync::Mutex<()>,
+}
+
+impl Sessions {
+    pub fn new(keeper: Client, program: PathBuf, agents: HashMap<String, PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            keeper,
+            program,
+            agents,
+            logs: Mutex::default(),
+            starting: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Follows every session driver the keeper holds, as after the server
+    /// started again.
+    pub async fn resume(self: &Arc<Self>) -> std::io::Result<()> {
+        if let Answer::Children { children } = self.keeper.done(&Request::List).await? {
+            for child in children {
+                if let Some(id) = child.id.strip_prefix(CHILD) {
+                    let log = self.log(id);
+                    self.follow(id, log);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The session `id`'s log, kept for as long as the server runs.
+    fn log(&self, id: &str) -> Arc<Log> {
+        self.logs
+            .lock()
+            .unwrap()
+            .entry(id.into())
+            .or_insert_with(Log::new)
+            .clone()
+    }
+
+    /// Follows the driver of the session `id` into `log`, attaching again
+    /// from where it left off whenever the way to the keeper breaks, until
+    /// the driver ends.
+    fn follow(self: &Arc<Self>, id: &str, log: Arc<Log>) {
+        let (keeper, child) = (self.keeper.clone(), format!("{CHILD}{id}"));
+        tokio::spawn(async move {
+            let mut at = 0;
+            let mut pending = Vec::new();
+            loop {
+                if let Ok(attached) = keeper.attach(&child, at).await {
+                    match read_driver(attached, &log, &mut at, &mut pending).await {
+                        Ok(Followed::Ended) => {
+                            // The log keeps what the driver said; the keeper
+                            // need not.
+                            let _ = keeper.ask(&Request::Forget { id: child }).await;
+                            return;
+                        }
+                        Ok(Followed::Gone) => return,
+                        Ok(Followed::Broken) | Err(_) => {}
+                    }
+                }
+                tokio::time::sleep(FOLLOW_AGAIN).await;
+            }
+        });
+    }
+
+    /// Answers the stream of the session `id` until the client ends it.
+    pub async fn serve(self: Arc<Self>, stream: Stream, id: String) {
+        let (sender, mut receiver) = stream.split();
+        let log = self.log(&id);
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        log.answers.lock().unwrap().push(answers);
+        let mut forwarding: Option<tokio::task::JoinHandle<()>> = None;
+        loop {
+            let message = tokio::select! {
+                message = receiver.recv() => message,
+                Some(reply) = answered.recv() => {
+                    if send(&sender, &reply).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let Ok(Some(message)) = message else {
+                break;
+            };
+            let request = match serde_json::from_slice::<SessionRequest>(&message) {
+                Ok(request) => request,
+                Err(error) => {
+                    let failed = SessionReply::Failed {
+                        id: String::new(),
+                        error: error.to_string(),
+                    };
+                    let _ = send(&sender, &failed).await;
+                    continue;
+                }
+            };
+            match request {
+                SessionRequest::Start {
+                    id: request,
+                    agent,
+                    dir,
+                    model,
+                } => {
+                    let reply = match self.start(&id, &agent, &dir, model.as_deref()).await {
+                        Ok(()) => SessionReply::Done { id: request },
+                        Err(error) => SessionReply::Failed {
+                            id: request,
+                            error: error.to_string(),
+                        },
+                    };
+                    let _ = send(&sender, &reply).await;
+                }
+                SessionRequest::Subscribe { from } => {
+                    if let Some(old) = forwarding.take() {
+                        old.abort();
+                    }
+                    forwarding = Some(tokio::spawn(forward(log.clone(), from, sender.clone())));
+                }
+                request @ (SessionRequest::Prompt { .. }
+                | SessionRequest::Interrupt { .. }
+                | SessionRequest::Answer { .. }
+                | SessionRequest::Stop { .. }) => {
+                    let request_id = match &request {
+                        SessionRequest::Prompt { id, .. }
+                        | SessionRequest::Interrupt { id }
+                        | SessionRequest::Answer { id, .. }
+                        | SessionRequest::Stop { id } => id.clone(),
+                        _ => unreachable!("matched above"),
+                    };
+                    let mut line = serde_json::to_vec(&request).expect("a request serializes");
+                    line.push(b'\n');
+                    if let Err(error) = self.keeper.write(&format!("{CHILD}{id}"), &line).await {
+                        let failed = SessionReply::Failed {
+                            id: request_id,
+                            error: format!("the session does not run: {error}"),
+                        };
+                        let _ = send(&sender, &failed).await;
+                    }
+                }
+            }
+        }
+        if let Some(forwarding) = forwarding {
+            forwarding.abort();
+        }
+    }
+
+    async fn start(
+        self: &Arc<Self>,
+        id: &str,
+        agent: &str,
+        dir: &str,
+        model: Option<&str>,
+    ) -> std::io::Result<()> {
+        let _turn = self.starting.lock().await;
+        let child = format!("{CHILD}{id}");
+        let held = match self.keeper.done(&Request::List).await? {
+            Answer::Children { children } => children.into_iter().find(|held| held.id == child),
+            _ => None,
+        };
+        let log = self.log(id);
+        match held {
+            Some(held) if held.exited.is_none() => return Ok(()),
+            // An ended driver's id is taken up by its next start.
+            Some(_) => {
+                self.keeper
+                    .done(&Request::Forget { id: child.clone() })
+                    .await?;
+            }
+            None => {}
+        }
+        let mut args = vec![
+            "driver".to_string(),
+            agent.to_string(),
+            "--dir".to_string(),
+            dir.to_string(),
+            "--first".to_string(),
+            log.next_seq().to_string(),
+        ];
+        if let Some(model) = model {
+            args.extend(["--model".to_string(), model.to_string()]);
+        }
+        if let Some(program) = self.agents.get(agent) {
+            args.extend([
+                "--program".to_string(),
+                program.to_string_lossy().into_owned(),
+            ]);
+        }
+        self.keeper
+            .done(&Request::Spawn {
+                id: child,
+                program: self.program.clone(),
+                args,
+                env: Vec::new(),
+                dir: PathBuf::from(dir),
+            })
+            .await?;
+        self.follow(id, log);
+        Ok(())
+    }
+}
+
+/// How following a driver ended.
+enum Followed {
+    /// The driver ended, and all it said is logged.
+    Ended,
+    /// The keeper holds no such driver.
+    Gone,
+    /// The way to the keeper broke; attach again from where it left off.
+    Broken,
+}
+
+/// Logs what a driver writes, from `at` on, keeping a line cut short in
+/// `pending` for the next attach.
+async fn read_driver(
+    mut attached: Attached,
+    log: &Log,
+    at: &mut u64,
+    pending: &mut Vec<u8>,
+) -> std::io::Result<Followed> {
+    while let Some(output) = attached.next().await? {
+        let (offset, data) = match output {
+            Output::Data { offset, data } => (offset, Attached::bytes(&data)?),
+            Output::Dropped { first } => {
+                // What the keeper let go of is gone; what follows starts
+                // after a line's end.
+                pending.clear();
+                *at = first;
+                continue;
+            }
+            Output::Exited { .. } => return Ok(Followed::Ended),
+            Output::Unknown => return Ok(Followed::Gone),
+        };
+        *at = offset + data.len() as u64;
+        pending.extend(data);
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            match serde_json::from_slice::<DriverOutput>(&line) {
+                Ok(DriverOutput::Event { event }) => log.push(event),
+                Ok(DriverOutput::Done { id }) => log.answer(SessionReply::Done { id }),
+                Ok(DriverOutput::Failed { id, error }) => {
+                    log.answer(SessionReply::Failed { id, error })
+                }
+                Err(_) => {}
+            }
+        }
+        if pending.len() > MAX_LINE {
+            pending.clear();
+        }
+    }
+    Ok(Followed::Broken)
+}
+
+/// Sends `log` from `from` on, then each event as it is logged.
+async fn forward(log: Arc<Log>, from: u64, sender: StreamSender) {
+    let mut told = log.told.subscribe();
+    let (truncated, held) = log.from(from);
+    if let Some(first) = truncated
+        && send(&sender, &SessionReply::Truncated { first })
+            .await
+            .is_err()
+    {
+        return;
+    }
+    let mut last = from.saturating_sub(1);
+    for event in held {
+        last = event.seq;
+        if send(&sender, &SessionReply::Event(event)).await.is_err() {
+            return;
+        }
+    }
+    loop {
+        let missed = match told.recv().await {
+            Ok(event) if event.seq > last => vec![event],
+            Ok(_) => continue,
+            // Fell behind: what the log holds after the last sent.
+            Err(broadcast::error::RecvError::Lagged(_)) => log.from(last + 1).1,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        for event in missed {
+            last = event.seq;
+            if send(&sender, &SessionReply::Event(event)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn send(sender: &StreamSender, reply: &SessionReply) -> Result<(), adroit_link::Error> {
+    sender
+        .send(serde_json::to_vec(reply).expect("a reply serializes"))
+        .await
+}

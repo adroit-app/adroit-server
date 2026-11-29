@@ -16,6 +16,8 @@ use adroit_link::{
     byte_stream, pipe, web_socket,
 };
 use adroit_protocol::StreamName;
+
+use crate::structured::Sessions;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -118,6 +120,7 @@ pub async fn start(
     files: &Files,
     listen: &[std::net::SocketAddr],
     hosts: Arc<dyn Hosts>,
+    sessions: Option<Arc<Sessions>>,
 ) -> std::io::Result<Running> {
     adroit_sys::fs::private_dir(&files.dir)?;
     let identity = Identity::load_or_create(&files.key).map_err(std::io::Error::other)?;
@@ -129,16 +132,16 @@ pub async fn start(
     let _ = std::fs::remove_file(&files.socket);
     let local = tokio::net::UnixListener::bind(&files.socket)?;
     {
-        let (server, hosts) = (server.clone(), hosts.clone());
+        let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
         tasks.push(tokio::spawn(async move {
             while let Ok((stream, _)) = local.accept().await {
                 let origin = adroit_link::local::origin_of(&stream).unwrap_or(Origin::Elsewhere);
-                let (server, hosts) = (server.clone(), hosts.clone());
+                let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
                 tokio::spawn(async move {
                     let (read, write) = byte_stream(stream);
                     if let Ok(Accepted::Link(connection)) = server.accept(read, write, origin).await
                     {
-                        relay(connection, hosts).await;
+                        relay(connection, hosts, sessions).await;
                     }
                 });
             }
@@ -149,13 +152,13 @@ pub async fn start(
     for address in listen {
         let listener = TcpListener::bind(address).await?;
         listening.push(listener.local_addr()?);
-        let (server, hosts) = (server.clone(), hosts.clone());
+        let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
         tasks.push(tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (server, hosts) = (server.clone(), hosts.clone());
+                let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
                 tokio::spawn(async move {
                     if let Ok(Some(connection)) = admit_tcp(&server, stream).await {
-                        relay(connection, hosts).await;
+                        relay(connection, hosts, sessions).await;
                     }
                 });
             }
@@ -215,10 +218,19 @@ async fn admit_tcp(
 
 /// Relays every stream `connection` opens to the host it names, until the
 /// link closes.
-pub async fn relay(mut connection: Connection, hosts: Arc<dyn Hosts>) {
+pub async fn relay(
+    mut connection: Connection,
+    hosts: Arc<dyn Hosts>,
+    sessions: Option<Arc<Sessions>>,
+) {
     while let Some(stream) = connection.accept().await {
-        let hosts = hosts.clone();
+        let (hosts, sessions) = (hosts.clone(), sessions.clone());
         tokio::spawn(async move {
+            if let Ok(StreamName::Session(id)) = stream.name().parse::<StreamName>()
+                && let Some(sessions) = sessions
+            {
+                return sessions.serve(stream, id).await;
+            }
             let _ = relay_stream(stream, hosts.as_ref()).await;
         });
     }
@@ -400,10 +412,13 @@ async fn serve(files: &Files, listen: Option<String>) -> std::io::Result<i32> {
         None => vec![(std::net::Ipv6Addr::UNSPECIFIED, DEFAULT_PORT).into()],
     };
     let hosts: Arc<dyn Hosts> = Arc::new(Discovered);
-    let running = match start(files, &addresses, hosts.clone()).await {
+    let sessions = structured_sessions().await;
+    let running = match start(files, &addresses, hosts.clone(), sessions.clone()).await {
         Err(error) if addresses == [(std::net::Ipv6Addr::UNSPECIFIED, DEFAULT_PORT).into()] => {
             let fallback = [(std::net::Ipv4Addr::UNSPECIFIED, DEFAULT_PORT).into()];
-            start(files, &fallback, hosts).await.map_err(|_| error)?
+            start(files, &fallback, hosts, sessions)
+                .await
+                .map_err(|_| error)?
         }
         running => running?,
     };
@@ -416,6 +431,29 @@ async fn serve(files: &Files, listen: Option<String>) -> std::io::Result<i32> {
     );
     keep_hosts_up().await;
     Ok(0)
+}
+
+/// The sessions this endpoint drives through their agents' protocols, their
+/// drivers kept by this instance's keeper: none when the keeper cannot be
+/// started, which leaves the hosts reachable all the same.
+async fn structured_sessions() -> Option<Arc<Sessions>> {
+    let keeper = match crate::keeping::ensure().await {
+        Ok(keeper) => keeper,
+        Err(error) => {
+            tracing::warn!(%error, "cannot start the keeper; sessions on streams are off");
+            return None;
+        }
+    };
+    let mut agents = std::collections::HashMap::new();
+    // The Codex `ADROIT_CODEX` names, else the one on `PATH`.
+    if let Some(codex) = std::env::var_os("ADROIT_CODEX").filter(|codex| !codex.is_empty()) {
+        agents.insert("codex".to_string(), PathBuf::from(codex));
+    }
+    let sessions = Sessions::new(keeper, crate::work_host::adroit_program(), agents);
+    if let Err(error) = sessions.resume().await {
+        tracing::warn!(%error, "cannot follow the sessions the keeper holds");
+    }
+    Some(sessions)
 }
 
 fn short(fingerprint: &Fingerprint) -> String {
