@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use adroit_protocol::{Content, EventKind, SessionReply};
+use adroit_protocol::{Content, EventKind, SessionReply, SessionsReply};
 
 mod support {
     pub mod isolated;
@@ -81,6 +81,20 @@ async fn reply(stream: &mut adroit_link::Stream) -> SessionReply {
     serde_json::from_slice(&message).unwrap()
 }
 
+/// The sessions the endpoint lists first on its sessions stream.
+async fn listed(link: &adroit_link::Connection) -> Vec<adroit_protocol::SessionSummary> {
+    let mut stream = link.open("sessions").unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(20), stream.recv())
+        .await
+        .expect("in time")
+        .unwrap()
+        .expect("a list");
+    match serde_json::from_slice(&message).unwrap() {
+        SessionsReply::Listed { sessions } => sessions,
+        other => panic!("{other:?}"),
+    }
+}
+
 async fn ask(stream: &adroit_link::Stream, request: serde_json::Value) {
     stream.send(request.to_string()).await.unwrap();
 }
@@ -132,7 +146,14 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
             serde_json::json!({ "op": "prompt", "id": "r2", "text": "hello" }),
         )
         .await;
-        turn(&mut session).await
+        let events = turn(&mut session).await;
+        let listed = listed(&link).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "s1");
+        assert_eq!(listed[0].agent, "codex");
+        assert_eq!(listed[0].conversation.as_deref(), Some("th"));
+        assert!(listed[0].running && !listed[0].working);
+        events
     });
     assert!(
         first.contains(&EventKind::MessageDelta {
@@ -147,6 +168,10 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
     let endpoint = Endpoint::start(root, &codex);
     let again = runtime.block_on(async {
         let link = link(root).await;
+        // The new endpoint lists the session from what it was started with.
+        let listed = listed(&link).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].dir, root.to_string_lossy());
         let mut session = link.open("session/s1").unwrap();
         ask(
             &session,

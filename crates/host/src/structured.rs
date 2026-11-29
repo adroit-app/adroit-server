@@ -6,16 +6,24 @@
 //! keeper into the session's log; a server that starts again follows each
 //! driver from the start of what the keeper holds, and so rebuilds the logs
 //! with the numbers they had.
+//!
+//! The `sessions` stream lists them all and tells each change; what each
+//! session was started with is written beside the keeper, so a server that
+//! starts again lists them as they were.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use adroit_drivers::DriverOutput;
 use adroit_keeper::{Answer, Attached, Client, Output, Request};
 use adroit_link::{Stream, StreamSender};
-use adroit_protocol::{EventKind, SessionEvent, SessionReply, SessionRequest};
+use adroit_protocol::{
+    EventKind, SessionEvent, SessionReply, SessionRequest, SessionSummary, SessionsReply,
+};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
 
 /// The prefix of a session driver's id in the keeper.
@@ -32,9 +40,15 @@ pub const KEPT_EVENTS: usize = 20_000;
 const FOLLOW_AGAIN: Duration = Duration::from_millis(500);
 
 struct Log {
+    id: String,
     events: Mutex<VecDeque<SessionEvent>>,
     /// The agent and folder the session's driver was last started with.
     started: Mutex<Option<(String, String)>>,
+    name: Mutex<Option<String>>,
+    /// Its driver runs.
+    running: AtomicBool,
+    /// Told the session's id whenever how it stands changes.
+    changed: broadcast::Sender<String>,
     /// Told each event as it is logged.
     told: broadcast::Sender<SessionEvent>,
     /// Where each open stream of the session is sent the answers to requests.
@@ -42,10 +56,14 @@ struct Log {
 }
 
 impl Log {
-    fn new() -> Arc<Self> {
+    fn new(id: &str, changed: broadcast::Sender<String>) -> Arc<Self> {
         Arc::new(Self {
+            id: id.into(),
             events: Mutex::new(VecDeque::new()),
             started: Mutex::new(None),
+            name: Mutex::new(None),
+            running: AtomicBool::new(false),
+            changed,
             told: broadcast::channel(1024).0,
             answers: Mutex::new(Vec::new()),
         })
@@ -83,6 +101,51 @@ impl Log {
             .unwrap_or(false)
     }
 
+    /// Whether an ask is open.
+    fn waiting(&self) -> bool {
+        let events = self.events.lock().unwrap();
+        let mut open = std::collections::HashSet::new();
+        for event in events.iter() {
+            match &event.kind {
+                EventKind::Asked { ask, .. } => {
+                    open.insert(ask.clone());
+                }
+                EventKind::AskClosed { ask, .. } => {
+                    open.remove(ask);
+                }
+                // A driver that started again holds no ask of the last one.
+                EventKind::Meta { .. } => open.clear(),
+                _ => {}
+            }
+        }
+        !open.is_empty()
+    }
+
+    fn tell(&self) {
+        let _ = self.changed.send(self.id.clone());
+    }
+
+    fn set_running(&self, running: bool) {
+        if self.running.swap(running, Ordering::Relaxed) != running {
+            self.tell();
+        }
+    }
+
+    fn summary(&self) -> Option<SessionSummary> {
+        let (agent, dir) = self.started.lock().unwrap().clone()?;
+        Some(SessionSummary {
+            id: self.id.clone(),
+            agent,
+            dir,
+            name: self.name.lock().unwrap().clone(),
+            conversation: self.conversation(),
+            running: self.running.load(Ordering::Relaxed),
+            working: self.working(),
+            waiting: self.waiting(),
+            last: self.next_seq() - 1,
+        })
+    }
+
     /// The number the next event of a new driver goes on from.
     fn next_seq(&self) -> u64 {
         self.events
@@ -103,7 +166,20 @@ impl Log {
             events.pop_front();
         }
         drop(events);
+        let telling = matches!(
+            event.kind,
+            EventKind::TurnStarted { .. }
+                | EventKind::TurnEnded { .. }
+                | EventKind::TurnFailed { .. }
+                | EventKind::TurnInterrupted { .. }
+                | EventKind::Asked { .. }
+                | EventKind::AskClosed { .. }
+                | EventKind::Meta { .. }
+        );
         let _ = self.told.send(event);
+        if telling {
+            self.tell();
+        }
     }
 
     fn answer(&self, reply: SessionReply) {
@@ -139,22 +215,108 @@ pub struct Sessions {
     /// Starts go one at a time, so two clients starting one session start
     /// one driver.
     starting: tokio::sync::Mutex<()>,
+    changed: broadcast::Sender<String>,
+    /// Where what each session was started with is written.
+    record: PathBuf,
+}
+
+/// What a session was started with, as it is written beside the keeper.
+#[derive(Clone, Serialize, Deserialize)]
+struct Recorded {
+    agent: String,
+    dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 impl Sessions {
     pub fn new(keeper: Client, program: PathBuf, agents: HashMap<String, PathBuf>) -> Arc<Self> {
+        let record = keeper
+            .socket()
+            .parent()
+            .map(|dir| dir.join("sessions.json"))
+            .unwrap_or_else(|| PathBuf::from("sessions.json"));
         Arc::new(Self {
             keeper,
             program,
             agents,
             logs: Mutex::default(),
             starting: tokio::sync::Mutex::new(()),
+            changed: broadcast::channel(1024).0,
+            record,
         })
+    }
+
+    fn recorded(&self) -> HashMap<String, Recorded> {
+        std::fs::read(&self.record)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn remember(&self) {
+        let recorded: HashMap<String, Recorded> = self
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, log)| {
+                let (agent, dir) = log.started.lock().unwrap().clone()?;
+                let name = log.name.lock().unwrap().clone();
+                Some((id.clone(), Recorded { agent, dir, name }))
+            })
+            .collect();
+        if let Ok(text) = serde_json::to_vec_pretty(&recorded) {
+            let _ = adroit_sys::fs::replace(&self.record, text, 0o600);
+        }
+    }
+
+    /// Answers the `sessions` stream: every session first, then each change,
+    /// until the client ends it.
+    pub async fn serve_list(self: Arc<Self>, stream: Stream) {
+        let (sender, mut receiver) = stream.split();
+        let mut changed = self.changed.subscribe();
+        let sessions: Vec<SessionSummary> = {
+            let logs: Vec<Arc<Log>> = self.logs.lock().unwrap().values().cloned().collect();
+            logs.iter().filter_map(|log| log.summary()).collect()
+        };
+        if send_list(&sender, &SessionsReply::Listed { sessions })
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            let id = tokio::select! {
+                id = changed.recv() => match id {
+                    Ok(id) => id,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                message = receiver.recv() => match message {
+                    Ok(Some(_)) => continue,
+                    _ => return,
+                },
+            };
+            let log = self.logs.lock().unwrap().get(&id).cloned();
+            if let Some(session) = log.and_then(|log| log.summary())
+                && send_list(&sender, &SessionsReply::Changed { session })
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+        }
     }
 
     /// Follows every session driver the keeper holds, as after the server
     /// started again.
     pub async fn resume(self: &Arc<Self>) -> std::io::Result<()> {
+        for (id, recorded) in self.recorded() {
+            let log = self.log(&id);
+            *log.started.lock().unwrap() = Some((recorded.agent, recorded.dir));
+            *log.name.lock().unwrap() = recorded.name;
+        }
         if let Answer::Children { children } = self.keeper.done(&Request::List).await? {
             for child in children {
                 if let Some(id) = child.id.strip_prefix(CHILD) {
@@ -172,7 +334,7 @@ impl Sessions {
             .lock()
             .unwrap()
             .entry(id.into())
-            .or_insert_with(Log::new)
+            .or_insert_with(|| Log::new(id, self.changed.clone()))
             .clone()
     }
 
@@ -181,6 +343,7 @@ impl Sessions {
     /// the driver ends.
     fn follow(self: &Arc<Self>, id: &str, log: Arc<Log>) {
         let (keeper, child) = (self.keeper.clone(), format!("{CHILD}{id}"));
+        log.set_running(true);
         tokio::spawn(async move {
             let mut at = 0;
             let mut pending = Vec::new();
@@ -191,9 +354,13 @@ impl Sessions {
                             // The log keeps what the driver said; the keeper
                             // need not.
                             let _ = keeper.ask(&Request::Forget { id: child }).await;
+                            log.set_running(false);
                             return;
                         }
-                        Ok(Followed::Gone) => return,
+                        Ok(Followed::Gone) => {
+                            log.set_running(false);
+                            return;
+                        }
                         Ok(Followed::Broken) | Err(_) => {}
                     }
                 }
@@ -240,7 +407,11 @@ impl Sessions {
                     dir,
                     model,
                     resume,
+                    name,
                 } => {
+                    if name.is_some() {
+                        *log.name.lock().unwrap() = name;
+                    }
                     let started = self
                         .start(&id, &agent, &dir, model.as_deref(), resume)
                         .await;
@@ -350,6 +521,8 @@ impl Sessions {
         match held {
             Some(held) if held.exited.is_none() => {
                 *log.started.lock().unwrap() = Some((agent.into(), dir.into()));
+                self.remember();
+                log.tell();
                 return Ok(());
             }
             // An ended driver's id is taken up by its next start.
@@ -390,6 +563,7 @@ impl Sessions {
             })
             .await?;
         *log.started.lock().unwrap() = Some((agent.into(), dir.into()));
+        self.remember();
         self.follow(id, log);
         Ok(())
     }
@@ -482,6 +656,12 @@ async fn forward(log: Arc<Log>, from: u64, sender: StreamSender) {
 }
 
 async fn send(sender: &StreamSender, reply: &SessionReply) -> Result<(), adroit_link::Error> {
+    sender
+        .send(serde_json::to_vec(reply).expect("a reply serializes"))
+        .await
+}
+
+async fn send_list(sender: &StreamSender, reply: &SessionsReply) -> Result<(), adroit_link::Error> {
     sender
         .send(serde_json::to_vec(reply).expect("a reply serializes"))
         .await

@@ -231,6 +231,9 @@ pub async fn relay(
                     return sessions.serve(stream, id).await;
                 }
                 (Ok(StreamName::File), _) => return crate::files::serve(stream).await,
+                (Ok(StreamName::Sessions), Some(sessions)) => {
+                    return sessions.serve_list(stream).await;
+                }
                 _ => {}
             }
             let _ = relay_stream(stream, hosts.as_ref()).await;
