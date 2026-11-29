@@ -115,13 +115,15 @@ pub trait Hosts: Send + Sync + 'static {
 }
 
 /// Starts an endpoint with the files in `files`, listening on its local
-/// socket and on `listen`.
+/// socket and on `listen`, where a browser is given Adroit Web from `web`.
 pub async fn start(
     files: &Files,
     listen: &[std::net::SocketAddr],
+    web: Option<PathBuf>,
     hosts: Arc<dyn Hosts>,
     sessions: Option<Arc<Sessions>>,
 ) -> std::io::Result<Running> {
+    let web: Option<Arc<Path>> = web.map(Into::into);
     adroit_sys::fs::private_dir(&files.dir)?;
     let identity = Identity::load_or_create(&files.key).map_err(std::io::Error::other)?;
     let peers = Arc::new(PeerFile::open(&files.peers)?);
@@ -152,12 +154,14 @@ pub async fn start(
     for address in listen {
         let listener = TcpListener::bind(address).await?;
         listening.push(listener.local_addr()?);
-        let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
+        let (server, hosts, sessions, web) =
+            (server.clone(), hosts.clone(), sessions.clone(), web.clone());
         tasks.push(tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
+                let (server, hosts, sessions, web) =
+                    (server.clone(), hosts.clone(), sessions.clone(), web.clone());
                 tokio::spawn(async move {
-                    if let Ok(Some(connection)) = admit_tcp(&server, stream).await {
+                    if let Ok(Some(connection)) = admit_tcp(&server, stream, web.as_deref()).await {
                         relay(connection, hosts, sessions).await;
                     }
                 });
@@ -190,18 +194,27 @@ pub async fn start(
     })
 }
 
-/// Answers a TCP connection as a raw link, or as a WebSocket when it opens
-/// with an HTTP request, which a link's first message never does.
+/// Answers a TCP connection as a raw link, or, when it opens with an HTTP
+/// request, which a link's first message never does, as a WebSocket if it
+/// asks to become one and with Adroit Web's files from `web` if not.
 async fn admit_tcp(
     server: &Server,
-    stream: TcpStream,
+    mut stream: TcpStream,
+    web: Option<&Path>,
 ) -> Result<Option<Connection>, adroit_link::PairError> {
     let mut first = [0; 4];
     let peeked = tokio::time::timeout(adroit_link::HANDSHAKE, stream.peek(&mut first))
         .await
         .map_err(|_| adroit_link::Error::Timeout)??;
-    let accepted = if &first[..peeked] == b"GET " {
-        let socket = tokio_tungstenite::accept_async(stream)
+    let accepted = if matches!(&first[..peeked], b"GET " | b"HEAD") {
+        let head = tokio::time::timeout(adroit_link::HANDSHAKE, crate::web::read_head(&mut stream))
+            .await
+            .map_err(|_| adroit_link::Error::Timeout)??;
+        if !crate::web::is_upgrade(&head) {
+            crate::web::answer(&head, web, &mut stream).await?;
+            return Ok(None);
+        }
+        let socket = tokio_tungstenite::accept_async(crate::web::Prefixed::new(head, stream))
             .await
             .map_err(std::io::Error::other)?;
         let (read, write) = web_socket(socket);
@@ -399,7 +412,7 @@ pub fn cli(operation: crate::cli::RemoteCommand) -> i32 {
         let files = Files::in_dir(&dir);
         use crate::cli::block_on;
         match operation {
-            RemoteCommand::Gateway { listen, .. } => block_on(serve(&files, listen))?,
+            RemoteCommand::Gateway { listen, web, .. } => block_on(serve(&files, listen, web))?,
             RemoteCommand::Pair => block_on(pair(&files))?,
             RemoteCommand::Devices => devices(&files),
             RemoteCommand::Revoke(prefix) => block_on(revoke(&files, &prefix))?,
@@ -409,7 +422,8 @@ pub fn cli(operation: crate::cli::RemoteCommand) -> i32 {
     done.unwrap_or_else(|error| crate::cli::failed(error, 1))
 }
 
-async fn serve(files: &Files, listen: Option<String>) -> std::io::Result<i32> {
+async fn serve(files: &Files, listen: Option<String>, web: Option<String>) -> std::io::Result<i32> {
+    let web = web.map(PathBuf::from).or_else(crate::web::installed);
     let addresses: Vec<std::net::SocketAddr> = match listen {
         Some(address) => vec![address.parse().map_err(std::io::Error::other)?],
         // Every interface: a client is let in only with a paired key, so a
@@ -418,10 +432,18 @@ async fn serve(files: &Files, listen: Option<String>) -> std::io::Result<i32> {
     };
     let hosts: Arc<dyn Hosts> = Arc::new(Discovered);
     let sessions = structured_sessions().await;
-    let running = match start(files, &addresses, hosts.clone(), sessions.clone()).await {
+    let running = match start(
+        files,
+        &addresses,
+        web.clone(),
+        hosts.clone(),
+        sessions.clone(),
+    )
+    .await
+    {
         Err(error) if addresses == [(std::net::Ipv6Addr::UNSPECIFIED, DEFAULT_PORT).into()] => {
             let fallback = [(std::net::Ipv4Addr::UNSPECIFIED, DEFAULT_PORT).into()];
-            start(files, &fallback, hosts, sessions)
+            start(files, &fallback, web.clone(), hosts, sessions)
                 .await
                 .map_err(|_| error)?
         }

@@ -46,6 +46,7 @@ async fn endpoint(dir: &Path, listen: &[std::net::SocketAddr]) -> Running {
     start(
         &Files::in_dir(&dir.join("state")),
         listen,
+        Some(dir.join("web")),
         Arc::new(hosts),
         None,
     )
@@ -141,4 +142,37 @@ async fn an_unpaired_client_over_tcp_is_refused_and_a_paired_one_links_over_a_we
         said(link.open("control").unwrap(), b"over the web").await,
         b"work:over the web"
     );
+}
+
+#[tokio::test]
+async fn a_browser_is_given_adroit_web_where_it_links() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("web")).unwrap();
+    std::fs::write(dir.path().join("web/index.html"), "<!doctype html>").unwrap();
+    let running = endpoint(dir.path(), &["127.0.0.1:0".parse().unwrap()]).await;
+    let address = running.listening[0];
+
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut page = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stream.read_to_string(&mut page))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
+    assert!(page.ends_with("<!doctype html>"));
+
+    // The same port still upgrades a WebSocket, as the page's link does.
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (socket, _) = tokio_tungstenite::client_async(format!("ws://{address}/"), stream)
+        .await
+        .unwrap();
+    let (read, write) = web_socket(socket);
+    assert!(matches!(
+        connect(read, write, &Identity::generate(), running.server).await,
+        Err(Error::Refused(_))
+    ));
 }

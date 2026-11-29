@@ -47,6 +47,9 @@ pub enum RemoteCommand {
     /// Let paired clients reach the hosts over the network.
     Gateway {
         listen: Option<String>,
+        /// The folder Adroit Web is given from, in place of the one
+        /// installed beside the server.
+        web: Option<String>,
         /// Whether it announces itself on the local network.
         advertise: bool,
     },
@@ -58,6 +61,7 @@ pub enum RemoteCommand {
     /// Run the hosts and the gateway as the user's services.
     Enable {
         listen: Option<String>,
+        web: Option<String>,
         advertise: bool,
     },
     Disable,
@@ -73,12 +77,14 @@ fn remote(args: &[String]) -> Option<Command> {
         "info" => RemoteCommand::Info,
         "gateway" => RemoteCommand::Gateway {
             listen: None,
+            web: None,
             advertise: true,
         },
         "pair" => RemoteCommand::Pair,
         "devices" => RemoteCommand::Devices,
         "enable" => RemoteCommand::Enable {
             listen: None,
+            web: None,
             advertise: true,
         },
         "disable" => RemoteCommand::Disable,
@@ -98,6 +104,13 @@ fn remote(args: &[String]) -> Option<Command> {
                 "--no-advertise",
                 RemoteCommand::Gateway { advertise, .. } | RemoteCommand::Enable { advertise, .. },
             ) if *advertise => *advertise = false,
+            ("--web", RemoteCommand::Gateway { web, .. } | RemoteCommand::Enable { web, .. })
+                if web.is_none() =>
+            {
+                let (value, after) = rest.split_first()?;
+                *web = Some(value.clone());
+                rest = after;
+            }
             ("--instance", _) if instance.is_none() => {
                 let (value, after) = rest.split_first().filter(|(v, _)| is_instance(v))?;
                 instance = Some(value.clone());
@@ -284,7 +297,7 @@ impl Command {
     }
 }
 
-pub const USAGE: &str = "usage: adroit [[--instance <name>] [--new-window] | --version | connect [--check | discover | pair <address> [--name <name>]] | terminal … | mcp … | editor … | session … | daemon [stop | restart] [--force] | host [stop | restart] [--force] | remote <daemon|host|info|gateway [--listen <address>] [--no-advertise]|pair|devices|revoke <fingerprint>|enable [--listen <address>] [--no-advertise]|disable|restart> [--instance <name>]]";
+pub const USAGE: &str = "usage: adroit [[--instance <name>] [--new-window] | --version | connect [--check | discover | pair <address> [--name <name>]] | terminal … | mcp … | editor … | session … | daemon [stop | restart] [--force] | host [stop | restart] [--force] | remote <daemon|host|info|gateway [--listen <address>] [--web <dir>] [--no-advertise]|pair|devices|revoke <fingerprint>|enable [--listen <address>] [--web <dir>] [--no-advertise]|disable|restart> [--instance <name>]]";
 
 /// The command `args` ask for; `None` for one adroit does not know, which
 /// must not open a window: a program that ran an older adroit's subcommand
@@ -699,13 +712,23 @@ mod tests {
             asked(&["remote", "gateway"]),
             remote(RemoteCommand::Gateway {
                 listen: None,
+                web: None,
                 advertise: true
+            })
+        );
+        assert_eq!(
+            asked(&["remote", "gateway", "--web", "dist"]),
+            remote(RemoteCommand::Gateway {
+                listen: None,
+                web: Some("dist".into()),
+                advertise: true,
             })
         );
         assert_eq!(
             asked(&["remote", "gateway", "--listen", "192.168.1.5:47130"]),
             remote(RemoteCommand::Gateway {
                 listen: Some("192.168.1.5:47130".into()),
+                web: None,
                 advertise: true,
             })
         );
@@ -721,6 +744,7 @@ mod tests {
             Some(Command::Remote {
                 operation: RemoteCommand::Gateway {
                     listen: Some("[::]:1".into()),
+                    web: None,
                     advertise: true,
                 },
                 instance: Some("ai".into())
@@ -746,6 +770,7 @@ mod tests {
             asked(&["remote", "enable"]),
             remote(RemoteCommand::Enable {
                 listen: None,
+                web: None,
                 advertise: true
             })
         );
@@ -753,6 +778,7 @@ mod tests {
             asked(&["remote", "enable", "--listen", "10.0.0.2:47130"]),
             remote(RemoteCommand::Enable {
                 listen: Some("10.0.0.2:47130".into()),
+                web: None,
                 advertise: true,
             })
         );
@@ -779,6 +805,7 @@ mod tests {
             ]),
             remote(RemoteCommand::Gateway {
                 listen: Some("10.0.0.2:1".into()),
+                web: None,
                 advertise: false
             })
         );
@@ -786,6 +813,7 @@ mod tests {
             asked(&["remote", "enable", "--no-advertise"]),
             remote(RemoteCommand::Enable {
                 listen: None,
+                web: None,
                 advertise: false
             })
         );

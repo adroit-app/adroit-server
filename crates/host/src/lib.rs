@@ -55,6 +55,7 @@ pub mod terminals;
 mod testing;
 pub mod themes;
 pub mod watch;
+pub mod web;
 pub mod work;
 pub mod work_host;
 pub mod workspaces;

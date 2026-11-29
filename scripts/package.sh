@@ -5,7 +5,9 @@
 #   package.sh <version> <dist>
 #
 # The tarball unpacks into one folder named as it is, holding adroit-server
-# and the licences every copy carries. The release runs this with the tag's
+# and the licences every copy carries, and, when ADROIT_WEB names the folder
+# Adroit Web was built into, that build as web/, which the gateway gives to
+# browsers. The release runs this with the tag's
 # version; CI runs it with a placeholder, so a release is never its first run.
 set -euo pipefail
 version=$1
@@ -35,6 +37,10 @@ trap 'rm -rf "$stage"' EXIT
 folder="$stage/$name"
 mkdir -p "$folder/licenses/fonts" "$dist"
 cp "$binary" "$folder/"
+if [ -n "${ADROIT_WEB:-}" ]; then
+  [ -f "$ADROIT_WEB/index.html" ] || { echo "error: $ADROIT_WEB holds no index.html" >&2 && exit 1; }
+  cp -R "$ADROIT_WEB" "$folder/web"
+fi
 cp "$root/LICENSE" "$folder/licenses/"
 cp "$root/assets/fonts/LICENSE" "$root/assets/fonts/OFL.txt" "$folder/licenses/fonts/"
 tar -C "$stage" -czf "$dist/$name.tar.gz" "$name"

@@ -43,6 +43,9 @@ pub struct Plan {
     /// The PATH the services start with.
     pub path: String,
     pub listen: Option<String>,
+    /// The folder the gateway gives Adroit Web from, in place of the one
+    /// installed beside it.
+    pub web: Option<PathBuf>,
     /// Whether the gateway announces itself on the local network.
     pub advertise: bool,
     pub home: PathBuf,
@@ -90,6 +93,9 @@ fn arguments(plan: &Plan, role: Role) -> Vec<String> {
     ];
     if let (Role::Gateway, Some(listen)) = (role, &plan.listen) {
         arguments.extend(["--listen".into(), listen.clone()]);
+    }
+    if let (Role::Gateway, Some(web)) = (role, &plan.web) {
+        arguments.extend(["--web".into(), web.display().to_string()]);
     }
     if role == Role::Gateway && !plan.advertise {
         arguments.push("--no-advertise".into());
@@ -424,15 +430,22 @@ pub fn cli(operation: crate::cli::RemoteCommand) -> i32 {
             .and_then(|shell| crate::env::login_path(&shell))
             .or_else(|| std::env::var("PATH").ok())
             .unwrap_or_else(|| "/usr/bin:/bin".into());
-        let (listen, advertise) = match &operation {
-            RemoteCommand::Enable { listen, advertise } => (listen.clone(), *advertise),
-            _ => (None, true),
+        let (listen, web, advertise) = match &operation {
+            RemoteCommand::Enable {
+                listen,
+                web,
+                advertise,
+            } => (listen.clone(), web.clone(), *advertise),
+            _ => (None, None, true),
         };
+        // The service starts elsewhere than here, so a folder is named whole.
+        let web = web.map(std::path::absolute).transpose()?;
         let plan = Plan {
             program: std::env::current_exe()?,
             instance: crate::paths::instance(),
             path,
             listen,
+            web,
             advertise,
             home: adroit_model::paths::home(),
             logs,
@@ -545,6 +558,7 @@ mod tests {
             instance: "ai".into(),
             path: "/opt/homebrew/bin:/usr/bin:/bin".into(),
             listen: Some("10.0.0.2:47130".into()),
+            web: None,
             advertise: true,
             home: home.into(),
             logs: home.join("logs"),
@@ -589,6 +603,13 @@ mod tests {
                 .contains("<string>--listen</string>\n\t\t<string>10.0.0.2:47130</string>")
         );
         assert!(!gateway.text.contains("--no-advertise"));
+        let mut served = plan(Path::new("/Users/u"));
+        served.web = Some("/opt/web".into());
+        assert!(
+            super::units(&served, Platform::Launchd)[0]
+                .text
+                .contains("<string>--web</string>\n\t\t<string>/opt/web</string>")
+        );
         let mut hidden = plan(Path::new("/Users/u"));
         hidden.advertise = false;
         assert!(
