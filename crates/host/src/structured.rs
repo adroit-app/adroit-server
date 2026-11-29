@@ -632,11 +632,21 @@ async fn forward(log: Arc<Log>, from: u64, sender: StreamSender) {
         return;
     }
     let mut last = from.saturating_sub(1);
+    let mut sent = None;
     for event in held {
         last = event.seq;
+        sent = Some(event.seq);
         if send(&sender, &SessionReply::Event(event)).await.is_err() {
             return;
         }
+    }
+    // Asked from past the end, nothing was sent: the log ends where it ends.
+    let caught_up = sent.unwrap_or_else(|| last.min(log.next_seq() - 1));
+    if send(&sender, &SessionReply::CaughtUp { last: caught_up })
+        .await
+        .is_err()
+    {
+        return;
     }
     loop {
         let missed = match told.recv().await {

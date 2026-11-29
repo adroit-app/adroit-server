@@ -148,6 +148,19 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
         .await;
         let events = turn(&mut session).await;
         let listed = listed(&link).await;
+        // Another subscriber is told where the logged events end.
+        let mut later = link.open("session/s1").unwrap();
+        ask(&later, serde_json::json!({ "op": "subscribe", "from": 1 })).await;
+        let mut logged = Vec::new();
+        let caught_up = loop {
+            match reply(&mut later).await {
+                SessionReply::Event(event) => logged.push(event.seq),
+                SessionReply::CaughtUp { last } => break last,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(caught_up, listed[0].last);
+        assert_eq!(logged.last(), Some(&caught_up));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "s1");
         assert_eq!(listed[0].agent, "codex");
@@ -186,10 +199,14 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
             serde_json::json!({ "op": "start", "id": "r3", "agent": "codex", "dir": dir }),
         )
         .await;
-        assert_eq!(
-            reply(&mut session).await,
-            SessionReply::Done { id: "r3".into() }
-        );
+        // The subscription caught up before or during the turn it read.
+        let started = loop {
+            match reply(&mut session).await {
+                SessionReply::Event(_) | SessionReply::CaughtUp { .. } => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(started, SessionReply::Done { id: "r3".into() });
         ask(&session, serde_json::json!({ "op": "tui", "id": "r4" })).await;
         let tui = loop {
             match reply(&mut session).await {

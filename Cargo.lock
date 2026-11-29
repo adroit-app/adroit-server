@@ -91,7 +91,7 @@ dependencies = [
 [[package]]
 name = "adroit-link"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=c9a7ffdb4b60d025553e677f411fd87022fe248a#c9a7ffdb4b60d025553e677f411fd87022fe248a"
+source = "git+https://github.com/adroit-app/adroit-link?rev=4705f70d314487065bef9d89858b3e1edc25e499#4705f70d314487065bef9d89858b3e1edc25e499"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -121,7 +121,7 @@ dependencies = [
 [[package]]
 name = "adroit-model"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=c9a7ffdb4b60d025553e677f411fd87022fe248a#c9a7ffdb4b60d025553e677f411fd87022fe248a"
+source = "git+https://github.com/adroit-app/adroit-link?rev=4705f70d314487065bef9d89858b3e1edc25e499#4705f70d314487065bef9d89858b3e1edc25e499"
 dependencies = [
  "schemars",
  "serde",
@@ -134,7 +134,7 @@ dependencies = [
 [[package]]
 name = "adroit-protocol"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=c9a7ffdb4b60d025553e677f411fd87022fe248a#c9a7ffdb4b60d025553e677f411fd87022fe248a"
+source = "git+https://github.com/adroit-app/adroit-link?rev=4705f70d314487065bef9d89858b3e1edc25e499#4705f70d314487065bef9d89858b3e1edc25e499"
 dependencies = [
  "adroit-model",
  "schemars",
@@ -703,7 +703,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1805,7 +1805,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2153,7 +2153,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
