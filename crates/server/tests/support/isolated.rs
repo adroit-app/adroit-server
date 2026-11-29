@@ -73,6 +73,27 @@ impl Drop for Hosts {
                 .args([command, "stop"])
                 .output();
         }
+        // The keeper outlives every endpoint by design, so nothing else ends
+        // it; left alone, each test would leave one running for good. On a
+        // thread of its own, since the test may drop this inside a runtime.
+        let socket = self
+            .0
+            .path()
+            .join("state/adroit/instances/headless-test/keeper/keeper.sock");
+        if socket.exists() {
+            let _ = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let keeper = adroit_keeper::Client::new(socket);
+                    let shutdown = keeper.ask(&adroit_keeper::Request::Shutdown);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown).await;
+                });
+            })
+            .join();
+        }
     }
 }
 
