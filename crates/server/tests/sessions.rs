@@ -235,3 +235,75 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
         let _ = keeper.ask(&adroit_keeper::Request::Shutdown).await;
     });
 }
+
+#[test]
+fn a_start_runs_claude_in_the_permission_mode_it_names_and_codex_refuses_one() {
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, APP_SERVER).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A Claude Code that writes down each way it was started, then waits.
+    let claude = root.join("claude");
+    let started = root.join("claude-args");
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexec sleep 60\n",
+            started.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let endpoint = Endpoint(
+        isolated(root)
+            .args(["remote", "gateway", "--listen", "127.0.0.1:0"])
+            .env("ADROIT_CODEX", &codex)
+            .env("ADROIT_CLAUDE", &claude)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let dir = root.to_string_lossy();
+        let mut asking = link.open("session/c1").unwrap();
+        ask(
+            &asking,
+            serde_json::json!({ "op": "start", "id": "r1", "agent": "claude", "dir": dir, "permission_mode": "default" }),
+        )
+        .await;
+        assert_eq!(reply(&mut asking).await, SessionReply::Done { id: "r1".into() });
+        // Claude Code's driver starts it for the first prompt.
+        ask(
+            &asking,
+            serde_json::json!({ "op": "prompt", "id": "r1p", "text": "hello" }),
+        )
+        .await;
+        let args = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                // The driver asks its agent things before the session runs.
+                let args = std::fs::read_to_string(&started).unwrap_or_default();
+                if let Some(run) = args.lines().find(|line| line.contains("--mcp-config")) {
+                    return run.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("claude started");
+        assert!(args.contains("--permission-mode default"), "{args}");
+
+        let mut refused = link.open("session/c2").unwrap();
+        ask(
+            &refused,
+            serde_json::json!({ "op": "start", "id": "r2", "agent": "codex", "dir": dir, "permission_mode": "default" }),
+        )
+        .await;
+        assert!(
+            matches!(reply(&mut refused).await, SessionReply::Failed { id, .. } if id == "r2")
+        );
+    });
+    drop(endpoint);
+}

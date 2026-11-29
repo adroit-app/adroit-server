@@ -408,13 +408,16 @@ impl Sessions {
                     model,
                     resume,
                     name,
+                    permission_mode,
                 } => {
                     if name.is_some() {
                         *log.name.lock().unwrap() = name;
                     }
-                    let started = self
-                        .start(&id, &agent, &dir, model.as_deref(), resume)
-                        .await;
+                    let asked = Asked {
+                        model: model.as_deref(),
+                        permission_mode: permission_mode.as_deref(),
+                    };
+                    let started = self.start(&id, &agent, &dir, asked, resume).await;
                     let reply = match started {
                         Ok(()) => SessionReply::Done { id: request },
                         Err(error) => SessionReply::Failed {
@@ -508,9 +511,16 @@ impl Sessions {
         id: &str,
         agent: &str,
         dir: &str,
-        model: Option<&str>,
+        asked: Asked<'_>,
         resume: Option<String>,
     ) -> std::io::Result<()> {
+        // Only Claude Code's driver starts its agent in a mode of its own;
+        // any other would run in the user's mode as if it were the one asked.
+        if asked.permission_mode.is_some() && agent != "claude" {
+            return Err(std::io::Error::other(format!(
+                "{agent} takes no permission mode"
+            )));
+        }
         let _turn = self.starting.lock().await;
         let child = format!("{CHILD}{id}");
         let held = match self.keeper.done(&Request::List).await? {
@@ -541,8 +551,11 @@ impl Sessions {
             "--first".to_string(),
             log.next_seq().to_string(),
         ];
-        if let Some(model) = model {
+        if let Some(model) = asked.model {
             args.extend(["--model".to_string(), model.to_string()]);
+        }
+        if let Some(mode) = asked.permission_mode {
+            args.extend(["--permission-mode".to_string(), mode.to_string()]);
         }
         if let Some(conversation) = resume.or_else(|| log.conversation()) {
             args.extend(["--resume".to_string(), conversation]);
@@ -567,6 +580,13 @@ impl Sessions {
         self.follow(id, log);
         Ok(())
     }
+}
+
+/// What a start asks of the agent beyond which it is and where.
+#[derive(Clone, Copy, Default)]
+struct Asked<'a> {
+    model: Option<&'a str>,
+    permission_mode: Option<&'a str>,
 }
 
 /// How following a driver ended.
