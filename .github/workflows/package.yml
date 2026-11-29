@@ -1,7 +1,8 @@
 name: Package
 
 # The tarballs a release attaches, built the way the release builds them:
-# with rustup, outside Nix, from the version given, stamped first.
+# with rustup, outside Nix, from the version given, stamped first, with the
+# Adroit Web release assets/web/RELEASE pins.
 on:
   workflow_call:
     inputs:
@@ -33,6 +34,8 @@ jobs:
         run: |
           version="${VERSION#v}"
           perl scripts/stamp-version.pl "$version"
+          ADROIT_WEB=$(scripts/fetch-web.sh "$RUNNER_TEMP/web")
+          export ADROIT_WEB
           just package "$version"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
