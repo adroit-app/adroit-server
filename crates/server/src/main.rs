@@ -10,6 +10,9 @@ fn main() {
     if args.first().is_some_and(|arg| arg == "keeper") {
         std::process::exit(keeper::run(&args[1..]));
     }
+    if args.first().is_some_and(|arg| arg == "approvals") {
+        std::process::exit(approvals(&args[1..]));
+    }
     if args.first().is_some_and(|arg| arg == "driver") {
         std::process::exit(driver::run(&args[1..]));
     }
@@ -118,4 +121,27 @@ fn main() {
         Some(Command::InOwnLogin(_)) => unreachable!("run before the instance is settled"),
     };
     std::process::exit(code)
+}
+
+/// `adroit-server approvals <socket>`: the permission prompt tool a Claude Code
+/// session's driver gives it, as an MCP server on stdio.
+fn approvals(args: &[String]) -> i32 {
+    let [socket] = args else {
+        eprintln!("usage: adroit-server approvals <socket>");
+        return 2;
+    };
+    let served = tokio::runtime::Runtime::new().and_then(|runtime| {
+        runtime.block_on(adroit_drivers::approvals::serve(
+            std::path::Path::new(socket),
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+        ))
+    });
+    match served {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("adroit-server: {error}");
+            1
+        }
+    }
 }

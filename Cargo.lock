@@ -32,6 +32,7 @@ name = "adroit-drivers"
 version = "0.0.0"
 dependencies = [
  "adroit-protocol",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

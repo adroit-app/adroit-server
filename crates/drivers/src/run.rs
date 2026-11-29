@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use adroit_protocol::conversation::Frames;
 use adroit_protocol::{SessionEvent, SessionRequest};
 use serde_json::Value;
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::DriverOutput;
@@ -171,4 +171,189 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Drives Claude Code headless: `program -p` with stream-json, in `dir`,
+/// started when a prompt comes and resumed by its session id when it ended.
+/// Its approvals are asked through `approver approvals <socket>`, the MCP
+/// server [`crate::approvals`] serves, run as Claude Code's permission prompt
+/// tool.
+pub async fn claude(
+    program: PathBuf,
+    dir: PathBuf,
+    model: Option<String>,
+    first: u64,
+    approver: PathBuf,
+    requests: impl tokio::io::AsyncRead + Unpin,
+    mut out: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    use std::collections::HashMap;
+    use tokio::net::UnixListener;
+
+    // A folder of this driver's own, readable by its user alone, for the
+    // approvals socket and the MCP configuration naming it.
+    let private = tempfile::Builder::new()
+        .prefix("adroit-claude-")
+        .tempdir()?;
+    let socket = private.path().join("approvals.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let config = private.path().join("mcp.json");
+    std::fs::write(
+        &config,
+        serde_json::json!({ "mcpServers": { "adroit": {
+            "command": approver,
+            "args": ["approvals", socket],
+        } } })
+        .to_string(),
+    )?;
+
+    let mut driver = crate::claude::Claude::new();
+    let mut numbering = Numbering { next: first };
+    let mut requests = Frames::new(BufReader::new(requests));
+    let mut agent: Option<Agent> = None;
+    let mut waiting: HashMap<String, tokio::net::unix::OwnedWriteHalf> = HashMap::new();
+    let mut asked = 0u64;
+    loop {
+        let step = tokio::select! {
+            line = requests.next() => match line {
+                Ok(Some(line)) => match serde_json::from_str::<SessionRequest>(line.trim_end()) {
+                    Ok(SessionRequest::Stop { id }) => {
+                        write(&mut out, &DriverOutput::Done { id }).await?;
+                        break;
+                    }
+                    Ok(request) => driver.request(request),
+                    Err(error) => Step {
+                        to_agent: Vec::new(),
+                        out: vec![Said::Failed { id: String::new(), error: error.to_string() }],
+                    },
+                },
+                _ => break,
+            },
+            line = async {
+                match agent.as_mut() {
+                    Some(agent) => agent.lines.next().await,
+                    None => std::future::pending().await,
+                }
+            } => match line {
+                Ok(Some(line)) => match serde_json::from_str::<Value>(line.trim_end()) {
+                    Ok(message) => driver.message(message),
+                    Err(_) => continue,
+                },
+                _ => {
+                    if let Some(mut ended) = agent.take() {
+                        let _ = ended.child.wait().await;
+                    }
+                    driver.message(serde_json::json!({ "adroit": "exited" }))
+                }
+            },
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let (read, write) = stream.into_split();
+                let mut line = String::new();
+                if BufReader::new(read).read_line(&mut line).await.is_err() {
+                    continue;
+                }
+                let Ok(mut approval) = serde_json::from_str::<Value>(&line) else { continue };
+                asked += 1;
+                let id = format!("approval-{asked}");
+                waiting.insert(id.clone(), write);
+                approval["adroit"] = serde_json::json!("approval");
+                approval["id"] = serde_json::json!(id);
+                driver.message(approval)
+            },
+        };
+        for message in step.to_agent {
+            match message["adroit"].as_str() {
+                Some("answer") => {
+                    let id = message["id"].as_str().unwrap_or_default();
+                    if let Some(mut write) = waiting.remove(id) {
+                        let mut line = message.to_string();
+                        line.push('\n');
+                        let _ = write.write_all(line.as_bytes()).await;
+                    }
+                }
+                Some("interrupt") => {
+                    // As the headless docs say to: Claude Code ends the turn.
+                    if let Some(pid) = agent.as_ref().and_then(|agent| agent.child.id()) {
+                        // SAFETY: kill only sends a signal to the child.
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+                    }
+                }
+                _ => {
+                    if agent.is_none() {
+                        agent = Some(Agent::start(
+                            &program,
+                            &dir,
+                            model.as_deref(),
+                            driver.session.as_deref(),
+                            &config,
+                        )?);
+                    }
+                    if let Some(agent) = agent.as_mut() {
+                        let mut line = message.to_string();
+                        line.push('\n');
+                        agent.stdin.write_all(line.as_bytes()).await?;
+                        agent.stdin.flush().await?;
+                    }
+                }
+            }
+        }
+        for said in step.out {
+            write(&mut out, &numbering.output(said)).await?;
+        }
+    }
+    if let Some(mut agent) = agent {
+        let _ = agent.child.start_kill();
+        let _ = agent.child.wait().await;
+    }
+    Ok(())
+}
+
+/// One run of Claude Code.
+struct Agent {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: Frames<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Agent {
+    fn start(
+        program: &std::path::Path,
+        dir: &std::path::Path,
+        model: Option<&str>,
+        session: Option<&str>,
+        config: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args([
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ])
+            .args(["--verbose", "--include-partial-messages"])
+            .arg("--mcp-config")
+            .arg(config)
+            .args(["--permission-prompt-tool", crate::approvals::TOOL]);
+        if let Some(model) = model {
+            command.arg("--model").arg(model);
+        }
+        if let Some(session) = session {
+            command.arg("--resume").arg(session);
+        }
+        let mut child = command
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        Ok(Self {
+            stdin: child.stdin.take().expect("piped"),
+            lines: Frames::new(BufReader::new(child.stdout.take().expect("piped"))),
+            child,
+        })
+    }
 }

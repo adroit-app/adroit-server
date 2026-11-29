@@ -4,6 +4,8 @@
 //! [`DriverOutput`] lines, numbering the events itself, since it outlives the
 //! servers that read it. The server keeps them as the session's log.
 
+pub mod approvals;
+pub mod claude;
 pub mod codex;
 mod output;
 pub mod pi;

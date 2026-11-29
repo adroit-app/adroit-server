@@ -448,7 +448,11 @@ async fn structured_sessions() -> Option<Arc<Sessions>> {
     };
     let mut agents = std::collections::HashMap::new();
     // Each agent's program `ADROIT_<AGENT>` names, else the one on `PATH`.
-    for (agent, variable) in [("codex", "ADROIT_CODEX"), ("pi", "ADROIT_PI")] {
+    for (agent, variable) in [
+        ("codex", "ADROIT_CODEX"),
+        ("pi", "ADROIT_PI"),
+        ("claude", "ADROIT_CLAUDE"),
+    ] {
         if let Some(program) = std::env::var_os(variable).filter(|program| !program.is_empty()) {
             agents.insert(agent.to_string(), PathBuf::from(program));
         }
