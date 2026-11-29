@@ -12,7 +12,9 @@ use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::DriverOutput;
-use crate::codex::{Codex, Said, Step};
+use crate::codex::Codex;
+use crate::pi::Pi;
+use crate::step::{Driver, Said, Step};
 
 /// Numbers what a driver's steps say, from the number its session's log
 /// goes on from.
@@ -40,18 +42,51 @@ impl Numbering {
 
 /// Drives Codex's app server, started as `program app-server` in `dir`, with
 /// the session's requests read from `requests` and what happens written to
-/// `out`, its events numbered from `first`, until the requests end or the app
-/// server does.
+/// `out`, its events numbered from `first`.
 pub async fn codex(
     program: PathBuf,
     dir: PathBuf,
     model: Option<String>,
     first: u64,
     requests: impl tokio::io::AsyncRead + Unpin,
+    out: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let mut command = tokio::process::Command::new(&program);
+    command.arg("app-server");
+    let (codex, step) = Codex::new(dir.to_string_lossy(), model);
+    drive(command, dir, codex, step, first, requests, out).await
+}
+
+/// Drives Pi's RPC mode, started as `program --mode rpc` in `dir`.
+pub async fn pi(
+    program: PathBuf,
+    dir: PathBuf,
+    model: Option<String>,
+    first: u64,
+    requests: impl tokio::io::AsyncRead + Unpin,
+    out: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
+    let mut command = tokio::process::Command::new(&program);
+    command.args(["--mode", "rpc"]);
+    if let Some(model) = model {
+        command.arg("--model").arg(model);
+    }
+    let (pi, step) = Pi::new();
+    drive(command, dir, pi, step, first, requests, out).await
+}
+
+/// Runs `command` in `dir` as the agent `driver` translates, until the
+/// requests end, a client stops the session, or the agent ends.
+async fn drive(
+    mut command: tokio::process::Command,
+    dir: PathBuf,
+    mut driver: impl Driver,
+    first_step: Step,
+    first: u64,
+    requests: impl tokio::io::AsyncRead + Unpin,
     mut out: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
-    let mut agent = tokio::process::Command::new(&program)
-        .arg("app-server")
+    let mut agent = command
         .current_dir(&dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -59,8 +94,8 @@ pub async fn codex(
         .kill_on_drop(true)
         .spawn()?;
     let mut to_agent = agent.stdin.take().expect("piped");
-    // Written apart from reading, so that a long message to the app server
-    // never stops what it says from being read.
+    // Written apart from reading, so that a long message to the agent never
+    // stops what it says from being read.
     let (sending, mut queued) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         while let Some(message) = queued.recv().await {
@@ -75,7 +110,6 @@ pub async fn codex(
     let mut from_agent = Frames::new(BufReader::new(agent.stdout.take().expect("piped")));
     let mut requests = Frames::new(BufReader::new(requests));
     let mut numbering = Numbering { next: first };
-    let (mut codex, first_step) = Codex::new(dir.to_string_lossy(), model);
     deliver(first_step, &sending, &mut numbering, &mut out).await?;
     loop {
         let step = tokio::select! {
@@ -85,7 +119,7 @@ pub async fn codex(
                         write(&mut out, &DriverOutput::Done { id }).await?;
                         break;
                     }
-                    Ok(request) => codex.request(request),
+                    Ok(request) => driver.request(request),
                     Err(error) => Step {
                         to_agent: Vec::new(),
                         out: vec![Said::Failed { id: String::new(), error: error.to_string() }],
@@ -95,7 +129,7 @@ pub async fn codex(
             },
             line = from_agent.next() => match line {
                 Ok(Some(line)) => match serde_json::from_str::<Value>(line.trim_end()) {
-                    Ok(message) => codex.message(message),
+                    Ok(message) => driver.message(message),
                     Err(_) => continue,
                 },
                 _ => break,

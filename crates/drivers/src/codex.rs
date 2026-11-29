@@ -5,7 +5,7 @@
 //! request and each message of the app server, and says what to send the app
 //! server and what the session's events are.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use adroit_protocol::{
     Content, Delivery, EventKind, FileDiff, PlanItem, PlanSource, PlanStatus, Question, Reply,
@@ -13,13 +13,8 @@ use adroit_protocol::{
 };
 use serde_json::{Value, json};
 
-/// What one step of a driver says, before the driver numbers its events.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Said {
-    Event(EventKind),
-    Done { id: String },
-    Failed { id: String, error: String },
-}
+use crate::step::{Answers, Driver};
+pub use crate::step::{Said, Step};
 
 /// The agent's name in events that fit no common type.
 pub const AGENT: &str = "codex";
@@ -31,21 +26,6 @@ enum Call {
     Turn { request: String },
     Steer { request: String },
     Interrupt { request: String },
-}
-
-/// What one step says to do.
-#[derive(Debug, Default, PartialEq)]
-pub struct Step {
-    /// The messages to send the app server, in order.
-    pub to_agent: Vec<Value>,
-    /// What the driver writes out.
-    pub out: Vec<Said>,
-}
-
-impl Step {
-    fn event(&mut self, event: EventKind) {
-        self.out.push(Said::Event(event));
-    }
 }
 
 /// One session's thread on a Codex app server.
@@ -69,16 +49,8 @@ pub struct Codex {
     starting: bool,
     /// Why the thread could not start; every prompt fails with it.
     broken: Option<String>,
-    /// What each request that was carried out or failed came to, so that a
-    /// request sent again under its id is answered the same and done once.
-    answered: HashMap<String, Said>,
-    answered_order: VecDeque<String>,
-    /// The requests in flight, by id.
-    pending: HashSet<String>,
+    answers: Answers,
 }
-
-/// How many answered requests a session remembers.
-const REMEMBERED: usize = 1024;
 
 impl Codex {
     /// A session in `dir`, and the first message to send the app server.
@@ -95,9 +67,7 @@ impl Codex {
             waiting: VecDeque::new(),
             starting: false,
             broken: None,
-            answered: HashMap::new(),
-            answered_order: VecDeque::new(),
-            pending: HashSet::new(),
+            answers: Answers::default(),
         };
         let mut step = Step::default();
         let initialize = codex.call(
@@ -154,51 +124,19 @@ impl Codex {
         }
     }
 
-    /// Remembers what the requests `step` answered came to.
-    fn settle(&mut self, step: &Step) {
-        for said in &step.out {
-            if let Said::Done { id } | Said::Failed { id, .. } = said {
-                self.pending.remove(id);
-                if self.answered.insert(id.clone(), said.clone()).is_none() {
-                    self.answered_order.push_back(id.clone());
-                }
-                while self.answered_order.len() > REMEMBERED {
-                    if let Some(old) = self.answered_order.pop_front() {
-                        self.answered.remove(&old);
-                    }
-                }
-            }
-        }
-    }
-
     /// What `request` from a client comes to. A request sent again under an
     /// id already answered is answered the same; one still in flight, not
     /// again.
     pub fn request(&mut self, request: SessionRequest) -> Step {
-        let id = match &request {
-            SessionRequest::Prompt { id, .. }
-            | SessionRequest::Interrupt { id }
-            | SessionRequest::Answer { id, .. }
-            | SessionRequest::Start { id, .. }
-            | SessionRequest::Stop { id } => Some(id.clone()),
-            SessionRequest::Subscribe { .. } => None,
-        };
-        if let Some(id) = &id {
-            if let Some(said) = self.answered.get(id) {
-                return Step {
-                    to_agent: Vec::new(),
-                    out: vec![said.clone()],
-                };
-            }
-            if self.pending.contains(id) {
-                return Step::default();
-            }
+        let id = Answers::id(&request);
+        if let Some(again) = id.as_deref().and_then(|id| self.answers.again(id)) {
+            return again;
         }
         let step = self.carry_out(request);
         if let Some(id) = id {
-            self.pending.insert(id);
+            self.answers.sent(id);
         }
-        self.settle(&step);
+        self.answers.settle(&step);
         step
     }
 
@@ -280,7 +218,7 @@ impl Codex {
                 raw: message,
             }),
         }
-        self.settle(&step);
+        self.answers.settle(&step);
         step
     }
 
@@ -575,3 +513,13 @@ fn ask_id(id: &Value) -> String {
 
 #[cfg(test)]
 mod tests;
+
+impl Driver for Codex {
+    fn request(&mut self, request: SessionRequest) -> Step {
+        Codex::request(self, request)
+    }
+
+    fn message(&mut self, message: Value) -> Step {
+        Codex::message(self, message)
+    }
+}

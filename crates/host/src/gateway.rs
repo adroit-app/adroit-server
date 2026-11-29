@@ -447,9 +447,11 @@ async fn structured_sessions() -> Option<Arc<Sessions>> {
         }
     };
     let mut agents = std::collections::HashMap::new();
-    // The Codex `ADROIT_CODEX` names, else the one on `PATH`.
-    if let Some(codex) = std::env::var_os("ADROIT_CODEX").filter(|codex| !codex.is_empty()) {
-        agents.insert("codex".to_string(), PathBuf::from(codex));
+    // Each agent's program `ADROIT_<AGENT>` names, else the one on `PATH`.
+    for (agent, variable) in [("codex", "ADROIT_CODEX"), ("pi", "ADROIT_PI")] {
+        if let Some(program) = std::env::var_os(variable).filter(|program| !program.is_empty()) {
+            agents.insert(agent.to_string(), PathBuf::from(program));
+        }
     }
     let sessions = Sessions::new(keeper, crate::work_host::adroit_program(), agents);
     if let Err(error) = sessions.resume().await {
