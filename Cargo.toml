@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+# A placeholder: the tag is the only record of the version.
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/adroit-app/adroit-server"
+
+[workspace.dependencies]
+adroit-link = { git = "https://github.com/adroit-app/adroit-link", rev = "9503f37c3e1f01ce6074edd1db559a7cf1bcd264" }
+adroit-model = { git = "https://github.com/adroit-app/adroit-link", rev = "9503f37c3e1f01ce6074edd1db559a7cf1bcd264" }
+adroit-protocol = { git = "https://github.com/adroit-app/adroit-link", rev = "9503f37c3e1f01ce6074edd1db559a7cf1bcd264" }
+adroit-agents = { path = "crates/agents", version = "0.0.0" }
+adroit-host = { path = "crates/host", version = "0.0.0" }
+adroit-sys = { path = "crates/sys", version = "0.0.0" }
+adroit-term = { path = "crates/term", version = "0.0.0" }
+adroit-vcs = { path = "crates/vcs", version = "0.0.0" }
+
+felis-protocol = { git = "https://github.com/felis-terminal/felis", rev = "310c07ec7d1c63465d96395408dfa8812d184e49" }
+felis-daemon = { git = "https://github.com/felis-terminal/felis", rev = "310c07ec7d1c63465d96395408dfa8812d184e49" }
+felis-transport = { git = "https://github.com/felis-terminal/felis", rev = "310c07ec7d1c63465d96395408dfa8812d184e49" }
+base64 = "0.23.1"
+core-foundation = "0.10.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+libc = "0.2.190"
+regex = "1.13.1"
+resvg = { version = "0.48.1", default-features = false }
+ring = "0.17.14"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "io-std", "net"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+socket2 = { version = "0.6.5", features = ["all"] }
+schemars = { version = "1.2.3", features = ["uuid1"] }
+shell-words = "1.1.1"
+thiserror = "2.0.21"
+toml = { version = "1.1.8", features = ["preserve_order"] }
+toml_edit = "0.25.17"
+tempfile = "3.27.0"
+uuid = { version = "1.28.0", features = ["v4"] }
+windows-sys = "0.61.2"
