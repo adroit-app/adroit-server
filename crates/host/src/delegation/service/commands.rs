@@ -233,7 +233,8 @@ pub(super) async fn start(
         ));
     }
     if let Some(sessions) = &context.sessions
-        && let Some(mode) = driven_mode(&start, &chosen)
+        // A new worktree is made only for a session in a terminal yet.
+        && !start.worktree
     {
         let name = start
             .name
@@ -248,10 +249,11 @@ pub(super) async fn start(
             name: &name,
             name_given: start.name.is_some(),
             model: start.model.as_deref(),
-            permission_mode: mode.as_deref(),
+            permission_mode: None,
             parent: caller.id,
             prompt: &prompt,
-            profile: &profile,
+            profile: Some(&profile),
+            permissions: start.permissions.as_ref(),
         };
         let kept = sessions
             .open(&id, opening)
@@ -312,36 +314,6 @@ fn driven(
     let sessions = context.sessions.clone()?;
     let driven = sessions.driven(caller.id)?;
     Some((sessions, driven))
-}
-
-/// The permission mode a session `start` asks for runs in when it is driven,
-/// none for the user's own; none at all when only a session in a terminal
-/// can be started as asked: in a new worktree, from a profile of a login of
-/// its own or one that launches its agent its own way, neither of which a
-/// driver runs, or with permissions a driver cannot give its agent.
-fn driven_mode(
-    start: &protocol::Start,
-    chosen: &adroit_agents::AgentContext,
-) -> Option<Option<String>> {
-    use adroit_model::{AgentPermissions, CustomPermissions};
-    // A driver runs the agent's own program in the work host's environment:
-    // a profile that runs it another way would run as the default.
-    let as_it_comes = chosen.launch == adroit_model::config::Launch::default()
-        && chosen.options == adroit_model::profile::AgentOptions::of(chosen.agent());
-    if start.worktree || chosen.home.is_some() || !as_it_comes {
-        return None;
-    }
-    match (chosen.agent(), start.permissions.as_ref()) {
-        (_, None | Some(AgentPermissions::Default)) => Some(None),
-        (adroit_model::Agent::Claude, Some(AgentPermissions::Custom(custom))) => match &**custom {
-            CustomPermissions::Claude {
-                permission_mode,
-                disallowed_tools,
-            } if disallowed_tools.is_empty() => Some(Some(permission_mode.clone())),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// The sessions that have not ended, narrowed as `filter` asks.

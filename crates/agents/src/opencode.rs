@@ -207,6 +207,23 @@ impl AgentAdapter for OpenCode {
         }
     }
 
+    // Its server takes no interface's flags, only the configuration
+    // fragments, which [`config_variable`] hands it. Its driver asks the
+    // user for every permission OpenCode asks, so it can approve none of
+    // them on its own.
+    fn driven_args(&self, context: &AgentContext) -> Result<Vec<String>, String> {
+        if context.opencode().auto {
+            return Err(
+                "a driven OpenCode asks the user for every permission; it cannot approve on its own (auto)"
+                    .into(),
+            );
+        }
+        Ok(options(context)
+            .into_iter()
+            .skip_while(|arg| arg != FRAGMENT)
+            .collect())
+    }
+
     // A path pasted into OpenCode's input attaches the file; one in the
     // first prompt is text, which the model can read by.
     fn image_prompt(&self, text: &str, images: &[PathBuf]) -> String {

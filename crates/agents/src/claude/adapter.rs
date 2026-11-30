@@ -16,6 +16,10 @@ impl AgentAdapter for Claude {
         vec!["--append-system-prompt".into(), instructions.into()]
     }
 
+    fn driven_args(&self, context: &AgentContext) -> Result<Vec<String>, String> {
+        Ok(options(&context.claude()).args())
+    }
+
     fn image_prompt(&self, text: &str, images: &[PathBuf]) -> String {
         let mut prompt = text.to_string();
         for image in images {

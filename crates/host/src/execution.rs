@@ -346,7 +346,39 @@ fn configured(
 ) -> Result<(adroit_agents::AgentContext, adroit_model::TargetSelection), String> {
     let mut context =
         crate::programs::starting(settings, Some(request.agent), request.profile.as_ref())?;
-    match (&request.permissions, request.agent) {
+    permit(&mut context, &request.permissions, &request.cwd)?;
+    let model = context.options.model_mut();
+    let source = match &request.model {
+        Some(given) => {
+            if given.trim().is_empty() {
+                return Err("the model is empty".into());
+            }
+            *model = given.trim().to_string();
+            ModelSource::Explicit
+        }
+        None if model.trim().is_empty() => ModelSource::AgentDefault,
+        None => ModelSource::Settings,
+    };
+    let model = (!model.trim().is_empty()).then(|| model.trim().to_string());
+    let target = adroit_model::TargetSelection {
+        agent: request.agent,
+        requested_model: request.model.clone(),
+        model,
+        model_source: source,
+        permissions: request.permissions.clone(),
+    };
+    Ok((context, target))
+}
+
+/// `context`'s options made as `permissions` say for a session in `cwd`;
+/// the default ones leave the profile's as they are.
+pub(crate) fn permit(
+    context: &mut adroit_agents::AgentContext,
+    permissions: &AgentPermissions,
+    cwd: &Path,
+) -> Result<(), String> {
+    let agent = context.agent();
+    match (permissions, agent) {
         (AgentPermissions::Default, _) => {}
         (AgentPermissions::ReadOnly, Agent::Codex) => {
             if let Some(options) = context.codex_mut() {
@@ -361,12 +393,12 @@ fn configured(
             }
         }
         (AgentPermissions::ReadOnly, Agent::OpenCode) => {
-            adroit_agents::opencode::read_only(&mut context);
+            adroit_agents::opencode::read_only(context);
         }
         (AgentPermissions::ReadOnly, Agent::Claude) => {
             if let Some(options) = context.claude_mut() {
                 options.read_only = Some(
-                    adroit_agents::claude::ReadOnly::for_dir(&request.cwd)
+                    adroit_agents::claude::ReadOnly::for_dir(cwd)
                         .protected()
                         .to_vec(),
                 );
@@ -419,27 +451,7 @@ fn configured(
             _ => return Err("custom permissions belong to another agent".into()),
         },
     }
-    let model = context.options.model_mut();
-    let source = match &request.model {
-        Some(given) => {
-            if given.trim().is_empty() {
-                return Err("the model is empty".into());
-            }
-            *model = given.trim().to_string();
-            ModelSource::Explicit
-        }
-        None if model.trim().is_empty() => ModelSource::AgentDefault,
-        None => ModelSource::Settings,
-    };
-    let model = (!model.trim().is_empty()).then(|| model.trim().to_string());
-    let target = adroit_model::TargetSelection {
-        agent: request.agent,
-        requested_model: request.model.clone(),
-        model,
-        model_source: source,
-        permissions: request.permissions.clone(),
-    };
-    Ok((context, target))
+    Ok(())
 }
 
 pub fn select_target(

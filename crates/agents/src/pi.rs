@@ -69,6 +69,15 @@ impl AgentAdapter for Pi {
         vec!["--append-system-prompt".into(), instructions.into()]
     }
 
+    // Its RPC mode draws no interface to choose.
+    fn driven_args(&self, context: &AgentContext) -> Result<Vec<String>, String> {
+        let mut args = options(context);
+        if let Some(at) = args.iter().position(|arg| arg == "--tui-mode") {
+            args.drain(at..at + 2);
+        }
+        Ok(args)
+    }
+
     fn image_prompt(&self, text: &str, _images: &[PathBuf]) -> String {
         text.into()
     }

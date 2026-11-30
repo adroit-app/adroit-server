@@ -45,7 +45,8 @@ impl Numbering {
 /// its own adapter has for them.
 #[derive(Clone, Debug, Default)]
 pub struct Given {
-    /// Handed to the agent after the driver's own arguments.
+    /// Handed to the agent ahead of the driver's own arguments, after the
+    /// program, as a profile's launch puts its own.
     pub args: Vec<String>,
     /// The adroit whose `mcp` serves Adroit's MCP server, for Claude Code,
     /// whose MCP configuration the driver writes itself.
@@ -85,8 +86,7 @@ pub async fn codex(
         given,
     } = session;
     let mut command = tokio::process::Command::new(&program);
-    // Codex takes its root options after a subcommand too.
-    command.arg("app-server").args(&given.args);
+    command.args(&given.args).arg("app-server");
     let (codex, step) = Codex::resuming(dir.to_string_lossy(), model, resume);
     let codex = codex.instructed(given.instructions);
     drive(command, dir, codex, step, first, requests, out).await
@@ -107,14 +107,13 @@ pub async fn pi(
         given,
     } = session;
     let mut command = tokio::process::Command::new(&program);
-    command.args(["--mode", "rpc"]);
+    command.args(&given.args).args(["--mode", "rpc"]);
     if let Some(model) = model {
         command.arg("--model").arg(model);
     }
     if let Some(session) = resume {
         command.arg("--session").arg(session);
     }
-    command.args(&given.args);
     let (pi, step) = Pi::new();
     drive(command, dir, pi, step, first, requests, out).await
 }
@@ -423,6 +422,7 @@ impl Agent {
     ) -> std::io::Result<Self> {
         let mut command = tokio::process::Command::new(program);
         command
+            .args(given)
             .args([
                 "-p",
                 "--input-format",
@@ -443,7 +443,6 @@ impl Agent {
         if let Some(session) = session {
             command.arg("--resume").arg(session);
         }
-        command.args(given);
         let mut child = command
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -487,8 +486,8 @@ pub async fn opencode(
             .collect::<String>()
     };
     let mut agent = tokio::process::Command::new(&program)
-        .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
         .args(&given.args)
+        .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
         .env("OPENCODE_SERVER_PASSWORD", &password)
         .current_dir(&dir)
         .stdin(Stdio::null())

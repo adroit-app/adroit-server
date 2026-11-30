@@ -138,7 +138,7 @@ async fn claude_code_given_adroit_s_server_is_configured_with_it_beside_the_appr
     }
     let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
     assert!(
-        args.trim_end().ends_with("--append-system-prompt told"),
+        args.starts_with("--append-system-prompt told -p "),
         "{args}"
     );
     let config = args

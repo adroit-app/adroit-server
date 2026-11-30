@@ -703,15 +703,23 @@ impl Sessions {
                     permissions,
                     scratch,
                 } => {
-                    let unserved = [
-                        (profile.is_some(), "profile"),
-                        (permissions.is_some(), "permissions"),
-                        (scratch, "scratch"),
-                    ];
-                    if let Some((_, what)) = unserved.iter().find(|(asked, _)| *asked) {
-                        let _ = send(&sender, &not_served(request, what)).await;
+                    if scratch {
+                        let _ = send(&sender, &not_served(request, "scratch")).await;
                         continue;
                     }
+                    let profile = match profile
+                        .as_deref()
+                        .map(str::parse::<adroit_model::profile::ProfileId>)
+                        .transpose()
+                    {
+                        Ok(profile) => profile,
+                        Err(error) => {
+                            let error = format!("the profile is no profile id: {error}");
+                            let _ = send(&sender, &SessionReply::Failed { id: request, error })
+                                .await;
+                            continue;
+                        }
+                    };
                     if name.is_some() {
                         *log.name.lock().unwrap() = name;
                     }
@@ -720,6 +728,8 @@ impl Sessions {
                         permission_mode: permission_mode.as_deref(),
                         // A name a client gives is the user's.
                         name_given: log.name.lock().unwrap().is_some(),
+                        profile: profile.as_ref(),
+                        permissions: permissions.as_ref(),
                         ..Asked::default()
                     };
                     let started = self.start(&id, &agent, &dir, asked, resume).await;
@@ -885,12 +895,6 @@ impl Sessions {
         if let Some(conversation) = resume.or_else(|| log.conversation()) {
             args.extend(["--resume".to_string(), conversation]);
         }
-        if let Some(program) = self.agents.get(agent) {
-            args.extend([
-                "--program".to_string(),
-                program.to_string_lossy().into_owned(),
-            ]);
-        }
         // Written beside the keeper before it is recorded, so that a work
         // host that ends meanwhile leaves no record that nothing accounts for.
         let before = log
@@ -913,7 +917,15 @@ impl Sessions {
                 self.remember();
                 Some(launch.kept)
             }
-            Ok(None) => None,
+            Ok(None) => {
+                if let Some(program) = self.agents.get(agent) {
+                    args.extend([
+                        "--program".to_string(),
+                        program.to_string_lossy().into_owned(),
+                    ]);
+                }
+                None
+            }
             Err(error) => return Err(unstarted(error)),
         };
         log.generation.fetch_add(1, Ordering::SeqCst);
@@ -973,6 +985,9 @@ impl Sessions {
             name,
             name_given: asked.name_given,
             model: asked.model.map(str::to_string),
+            permissions: asked.permissions.cloned(),
+            permission_mode: asked.permission_mode.map(str::to_string),
+            program: self.agents.get(agent).cloned(),
             parent: asked
                 .parent
                 .or_else(|| before.as_ref().and_then(|kept| kept.parent)),
@@ -995,7 +1010,8 @@ impl Sessions {
             permission_mode: opening.permission_mode,
             parent: Some(opening.parent),
             name_given: opening.name_given,
-            profile: Some(opening.profile),
+            profile: opening.profile,
+            permissions: opening.permissions,
         };
         self.start(id, opening.agent, opening.dir, asked, None)
             .await?;
@@ -1077,6 +1093,8 @@ struct Asked<'a> {
     /// The profile of the user's settings it runs under; the agent's
     /// default when none is named.
     profile: Option<&'a adroit_model::profile::ProfileId>,
+    /// What its agent may do; the profile's own when none is named.
+    permissions: Option<&'a adroit_model::AgentPermissions>,
 }
 
 /// What another session opens a driven session with.
@@ -1089,7 +1107,8 @@ pub struct Opening<'a> {
     pub permission_mode: Option<&'a str>,
     pub parent: adroit_model::SessionId,
     pub prompt: &'a str,
-    pub profile: &'a adroit_model::profile::ProfileId,
+    pub profile: Option<&'a adroit_model::profile::ProfileId>,
+    pub permissions: Option<&'a adroit_model::AgentPermissions>,
 }
 
 /// The answer to the request `id` asking for `what`, which this server does

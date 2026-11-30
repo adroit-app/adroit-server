@@ -335,6 +335,11 @@ pub trait AgentAdapter: Sync {
     /// Arguments that add Adroit's `instructions` to the agent's own.
     fn instruction_args(&self, instructions: &str) -> Vec<String>;
 
+    /// The arguments that run the agent as `context`'s options say when a
+    /// driver drives it through its own protocol, put ahead of the driver's
+    /// own; refused for an option a driven agent cannot take.
+    fn driven_args(&self, context: &AgentContext) -> Result<Vec<String>, String>;
+
     fn deliver(
         &self,
         _context: AgentContext,
@@ -896,5 +901,64 @@ mod tests {
             claude.startup_readiness(&recorded("dev-channels-confirmed")),
             Some(adroit_model::StartupReadiness::Ready)
         );
+    }
+
+    #[test]
+    fn a_driven_claude_code_takes_its_profile_s_options_as_its_interface_does() {
+        let mut context = AgentContext::builtin(Agent::Claude);
+        let options = context.claude_mut().unwrap();
+        options.permission_mode = "acceptEdits".into();
+        options.disallowed_tools = vec!["Bash".into(), "WebFetch".into()];
+        let args = adapter(Agent::Claude).driven_args(&context).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--permission-mode",
+                "acceptEdits",
+                "--disallowedTools",
+                "Bash,WebFetch"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_driven_codex_takes_its_profile_s_options_as_overrides_of_its_app_server() {
+        let mut context = AgentContext::builtin(Agent::Codex);
+        let options = context.codex_mut().unwrap();
+        options.model = "gpt-6".into();
+        options.approval_policy = "never".into();
+        options.sandbox_mode = "read-only".into();
+        let args = adapter(Agent::Codex).driven_args(&context).unwrap();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                "model=\"gpt-6\"",
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "sandbox_mode=\"read-only\""
+            ]
+        );
+    }
+
+    #[test]
+    fn a_driven_pi_takes_its_profile_s_options_but_no_interface_to_draw() {
+        let mut context = AgentContext::builtin(Agent::Pi);
+        context.pi_mut().unwrap().tools = vec!["read".into(), "grep".into()];
+        let args = adapter(Agent::Pi).driven_args(&context).unwrap();
+        assert_eq!(args, ["--tools", "read,grep"]);
+    }
+
+    #[test]
+    fn a_driven_opencode_takes_its_profile_s_options_as_configuration_and_cannot_approve_alone() {
+        let mut context = AgentContext::builtin(Agent::OpenCode);
+        context.opencode_mut().unwrap().agent = "plan".into();
+        let args = adapter(Agent::OpenCode).driven_args(&context).unwrap();
+        let (_, config) = crate::opencode::config_variable(args).unwrap();
+        assert!(config.contains("\"default_agent\":\"plan\""), "{config}");
+        context.opencode_mut().unwrap().auto = true;
+        let refused = adapter(Agent::OpenCode).driven_args(&context).unwrap_err();
+        assert!(refused.contains("auto"), "{refused}");
     }
 }

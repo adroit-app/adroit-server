@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use adroit_model::{Agent, MessageId, SessionCode, SessionId};
+use adroit_model::{Agent, AgentPermissions, MessageId, SessionCode, SessionId};
 use serde::{Deserialize, Serialize};
 
 use crate::delegation::app::with_store;
@@ -55,6 +55,14 @@ pub struct Recording<'a> {
     /// The profile of the user's settings it runs under; the agent's
     /// default when none is named.
     pub profile: Option<adroit_model::profile::ProfileId>,
+    /// What its agent may do; the profile's own when none is named, and
+    /// the plain default for the default, whatever the profile says.
+    pub permissions: Option<AgentPermissions>,
+    /// Claude Code's own permission mode, over `permissions`.
+    pub permission_mode: Option<String>,
+    /// The agent's program the work host is told to start, for a profile
+    /// whose launch names none.
+    pub program: Option<PathBuf>,
 }
 
 /// What a driver is started with for its session to take part.
@@ -92,22 +100,20 @@ impl Delegating {
     /// start, and says how its driver starts for it to take part.
     pub async fn record(&self, recording: Recording<'_>) -> Result<Launch, String> {
         let settings = self.settings().await?;
-        let context = crate::programs::starting(
-            &settings,
-            Some(recording.agent),
-            recording.profile.as_ref(),
-        )?;
+        let context = resolved(&settings, &recording)?;
+        // Refused before anything is recorded.
+        adroit_agents::adapter(recording.agent).driven_args(&context)?;
         let profile = context.profile.as_str().to_string();
         let new = NewSession {
             parent: recording.parent,
             agent: recording.agent,
-            profile: context.profile,
-            home: context.home,
+            profile: context.profile.clone(),
+            home: context.home.clone(),
             name: recording.name.clone(),
             cwd: recording.dir.to_path_buf(),
             launch: settings.clone(),
             model: recording.model.clone(),
-            permissions: Default::default(),
+            permissions: recording.permissions.clone().unwrap_or_default(),
             started_ms: crate::delegation::now_ms(),
             name_given: recording.name_given,
             code: None,
@@ -131,12 +137,12 @@ impl Delegating {
         let delegation = Delegation::new(id, parent, self.root.clone(), token);
         let told = instructions(&settings, &self.program, &recording);
         let (args, mut env) = given(
-            recording.agent,
+            &context,
             &self.program,
             &delegation,
             &told,
             &self.within(crate::paths::instance_state).await,
-        );
+        )?;
         env.extend(delegation.environment());
         env.extend(FORWARDED.iter().filter_map(|name| {
             std::env::var(name)
@@ -264,52 +270,113 @@ fn instructions(settings: &Settings, program: &Path, recording: &Recording<'_>) 
     }
 }
 
-/// The driver's options and environment that give `agent` Adroit's MCP
-/// server, run as `program mcp` for `delegation`, and `instructions`, with
-/// `state` the instance's state, where Pi's extension is written.
+/// How the agent of `recording` runs: under its profile, as the user's
+/// `settings` have it, with the permissions, the permission mode and the
+/// model the start names over the profile's own options.
+fn resolved(
+    settings: &Settings,
+    recording: &Recording<'_>,
+) -> Result<adroit_agents::AgentContext, String> {
+    let mut context =
+        crate::programs::starting(settings, Some(recording.agent), recording.profile.as_ref())?;
+    match &recording.permissions {
+        None => {}
+        Some(AgentPermissions::Default) => plain(&mut context),
+        Some(permissions) => crate::execution::permit(&mut context, permissions, recording.dir)?,
+    }
+    if let (Some(mode), Some(options)) = (&recording.permission_mode, context.claude_mut()) {
+        options.permission_mode = mode.clone();
+    }
+    if let Some(model) = &recording.model {
+        if model.trim().is_empty() {
+            return Err("the model is empty".into());
+        }
+        *context.options.model_mut() = model.trim().to_string();
+    }
+    if let Some(options) = context.pi_mut()
+        && options.tools.iter().any(|tool| !tool.trim().is_empty())
+    {
+        // Pi leaves an MCP tool its list does not name inactive, so a session
+        // given its tools would lose those it reaches other sessions with.
+        options.tools.push(launch::TOOLS.into());
+    }
+    if let Some(program) = &recording.program
+        && context.launch.command.is_empty()
+    {
+        context.launch.command = vec![program.display().to_string()];
+    }
+    Ok(context)
+}
+
+/// `context`'s options with no permissions of the profile's own: what its
+/// agent may do is the agent's own default.
+fn plain(context: &mut adroit_agents::AgentContext) {
+    if let Some(options) = context.claude_mut() {
+        options.permission_mode.clear();
+        options.disallowed_tools.clear();
+        options.read_only = None;
+    }
+    if let Some(options) = context.codex_mut() {
+        options.approval_policy.clear();
+        options.sandbox_mode.clear();
+    }
+    if let Some(options) = context.pi_mut() {
+        options.tools.clear();
+    }
+    if let Some(options) = context.opencode_mut() {
+        options.agent.clear();
+        options.permissions.clear();
+        options.auto = false;
+    }
+}
+
+/// Variables, as a process is given them.
+type Variables = Vec<(String, String)>;
+
+/// The driver's options and environment that run the agent of `context` as
+/// its profile launches it, give it Adroit's MCP server, run as
+/// `program mcp` for `delegation`, and `instructions`, with `state` the
+/// instance's state, where Pi's extension is written.
 fn given(
-    agent: Agent,
+    context: &adroit_agents::AgentContext,
     program: &Path,
     delegation: &Delegation,
     instructions: &str,
     state: &Path,
-) -> (Vec<String>, Vec<(String, String)>) {
+) -> Result<(Vec<String>, Variables), String> {
+    let agent = context.agent();
     let adapter = adroit_agents::adapter(agent);
-    let passed = |args: Vec<String>| -> Vec<String> {
-        args.into_iter()
-            .flat_map(|arg| ["--arg".to_string(), arg])
-            .collect()
-    };
+    let mut args = adapter.driven_args(context)?;
+    let mut options = Vec::new();
     match agent {
         // The driver writes Claude Code's MCP configuration itself; the
         // messages come as prompts, so the server is no channel.
         Agent::Claude => {
-            let mut args = vec!["--allowedTools".to_string(), launch::TOOLS.to_string()];
+            args.extend(["--allowedTools".to_string(), launch::TOOLS.to_string()]);
             args.extend(adapter.instruction_args(instructions));
-            let mut options = vec!["--mcp".to_string(), program.display().to_string()];
-            options.extend(passed(args));
-            (options, Vec::new())
+            options.extend(["--mcp".to_string(), program.display().to_string()]);
         }
         // Codex's own developer instructions are read from the app server the
         // driver runs, so the driver puts these after them.
         Agent::Codex => {
-            let mut options = passed(delegation.args(agent, program));
+            args.extend(delegation.args(agent, program));
             options.extend(["--instructions".to_string(), instructions.to_string()]);
-            (options, Vec::new())
         }
         Agent::Pi => {
-            let mut args = adapter.integration_args(program, state);
+            args.extend(adapter.integration_args(program, state));
             args.extend(adapter.instruction_args(instructions));
-            (passed(args), Vec::new())
         }
-        // OpenCode's server takes them only in its configuration.
+        // OpenCode's launch takes its configuration fragments into the one
+        // variable its server reads them from.
         Agent::OpenCode => {
-            let mut args = delegation.args(agent, program);
+            args.extend(delegation.args(agent, program));
             args.extend(adapter.instruction_args(instructions));
-            let env = adroit_agents::opencode::config_variable(args);
-            (Vec::new(), env.into_iter().collect())
         }
     }
+    let (started, args, env) = adroit_agents::launch_in(context, args, Vec::new());
+    options.extend(["--program".to_string(), started]);
+    options.extend(args.into_iter().flat_map(|arg| ["--arg".to_string(), arg]));
+    Ok((options, env))
 }
 
 #[cfg(test)]
@@ -329,20 +396,37 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn claude_code_is_given_adroit_s_server_its_tools_and_the_instructions_but_no_channel() {
-        let (options, env) = given(
-            Agent::Claude,
+    /// The value `options` gives `flag`.
+    fn option<'a>(options: &'a [String], flag: &str) -> &'a str {
+        let at = options.iter().position(|o| o == flag).unwrap();
+        &options[at + 1]
+    }
+
+    fn given_to(
+        context: &adroit_agents::AgentContext,
+        state: &Path,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        given(
+            context,
             Path::new("/bin/adroit"),
             &delegation(),
             "told",
-            Path::new("/unused"),
-        );
-        let at = options.iter().position(|o| o == "--mcp").unwrap();
-        assert_eq!(options[at + 1], "/bin/adroit");
-        let args = handed(&options);
+            state,
+        )
+        .unwrap()
+    }
+
+    fn builtin(agent: Agent) -> adroit_agents::AgentContext {
+        adroit_agents::AgentContext::builtin(agent)
+    }
+
+    #[test]
+    fn claude_code_is_given_adroit_s_server_its_tools_and_the_instructions_but_no_channel() {
+        let (options, _) = given_to(&builtin(Agent::Claude), Path::new("/unused"));
+        assert_eq!(option(&options, "--mcp"), "/bin/adroit");
+        assert_eq!(option(&options, "--program"), "claude");
         assert_eq!(
-            args,
+            handed(&options),
             [
                 "--allowedTools",
                 launch::TOOLS,
@@ -351,42 +435,160 @@ mod tests {
             ]
         );
         assert!(!options.join(" ").contains("--channel"), "{options:?}");
-        assert!(env.is_empty());
     }
 
     #[test]
     fn codex_is_given_adroit_s_server_as_configuration_and_the_instructions_to_its_thread() {
-        let (options, _) = given(
-            Agent::Codex,
-            Path::new("/bin/adroit"),
-            &delegation(),
-            "told",
-            Path::new("/unused"),
-        );
+        let (options, _) = given_to(&builtin(Agent::Codex), Path::new("/unused"));
         let args = handed(&options);
         assert!(
             args.iter()
                 .any(|arg| arg == "mcp_servers.adroit.command=\"/bin/adroit\""),
             "{args:?}"
         );
-        let at = options.iter().position(|o| o == "--instructions").unwrap();
-        assert_eq!(options[at + 1], "told");
+        assert_eq!(option(&options, "--instructions"), "told");
     }
 
     #[test]
     fn the_credential_is_in_no_driver_s_options() {
         let state = tempfile::tempdir().unwrap();
         for agent in [Agent::Claude, Agent::Codex, Agent::Pi] {
-            let (options, env) = given(
-                agent,
-                Path::new("/bin/adroit"),
-                &delegation(),
-                "told",
-                state.path(),
-            );
+            let (options, env) = given_to(&builtin(agent), state.path());
             assert!(!options.join(" ").contains("secret"), "{options:?}");
             assert!(!format!("{env:?}").contains("secret"), "{env:?}");
         }
+    }
+
+    #[test]
+    fn a_profile_s_launch_runs_the_agent_with_its_variables_and_its_wrapper() {
+        let mut context = builtin(Agent::Codex);
+        context.launch.command = vec!["/opt/wrap".into(), "--quiet".into()];
+        context
+            .launch
+            .env
+            .insert("CODEX_HOME".into(), "/work/codex".into());
+        let (options, env) = given_to(&context, Path::new("/unused"));
+        assert_eq!(option(&options, "--program"), "/opt/wrap");
+        assert_eq!(handed(&options)[0], "--quiet");
+        assert!(
+            env.contains(&("CODEX_HOME".into(), "/work/codex".into())),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn a_profile_through_the_shell_runs_the_agent_through_it() {
+        let mut context = builtin(Agent::Codex);
+        context.launch.via_shell = true;
+        context.shell = "/bin/zsh".into();
+        let (options, _) = given_to(&context, Path::new("/unused"));
+        assert_eq!(option(&options, "--program"), "/bin/zsh");
+        let args = handed(&options);
+        assert_eq!(&args[..3], ["-l", "-i", "-c"]);
+        assert!(args.contains(&"codex".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn a_profile_with_a_login_of_its_own_runs_the_agent_in_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut context = builtin(Agent::Claude);
+        context.home = Some(home.path().join("work"));
+        context.adroit = "/bin/adroit".into();
+        let (options, _) = given_to(&context, Path::new("/unused"));
+        assert_eq!(option(&options, "--program"), "/bin/adroit");
+        let args = handed(&options);
+        assert_eq!(args[0], adroit_agents::own_login::SUBCOMMAND);
+        assert!(
+            args.contains(&home.path().join("work").display().to_string()),
+            "{args:?}"
+        );
+    }
+
+    fn settings() -> Settings {
+        Settings::parse(
+            "[[profiles]]\nid = \"claude\"\nagent = \"claude\"\n\n[[profiles]]\nid = \"careful\"\nagent = \"claude\"\n[profiles.claude]\npermission_mode = \"plan\"\ndisallowed_tools = [\"Bash\"]\n",
+        )
+        .unwrap()
+    }
+
+    fn recording(
+        profile: Option<&str>,
+        permissions: Option<AgentPermissions>,
+    ) -> Recording<'static> {
+        Recording {
+            id: SessionId::new(),
+            agent: Agent::Claude,
+            dir: Path::new("/repo"),
+            name: "fix".into(),
+            name_given: false,
+            model: None,
+            parent: None,
+            profile: profile.map(|profile| profile.parse().unwrap()),
+            permissions,
+            permission_mode: None,
+            program: None,
+        }
+    }
+
+    #[test]
+    fn no_profile_is_the_agent_s_default_and_one_named_is_that_profile() {
+        let settings = settings();
+        let default = resolved(&settings, &recording(None, None)).unwrap();
+        assert_eq!(
+            default.profile,
+            adroit_model::profile::ProfileId::builtin(Agent::Claude)
+        );
+        let named = resolved(&settings, &recording(Some("careful"), None)).unwrap();
+        assert_eq!(named.profile.as_str(), "careful");
+        let missing = resolved(&settings, &recording(Some("gone"), None)).unwrap_err();
+        assert!(missing.contains("gone"), "{missing}");
+    }
+
+    #[test]
+    fn no_permissions_keep_the_profile_s_and_the_default_ones_are_the_plain_default() {
+        let settings = settings();
+        let own = resolved(&settings, &recording(Some("careful"), None)).unwrap();
+        assert_eq!(
+            (
+                own.claude().permission_mode.as_str(),
+                own.claude().disallowed_tools.clone()
+            ),
+            ("plan", vec!["Bash".to_string()])
+        );
+        let plain = resolved(
+            &settings,
+            &recording(Some("careful"), Some(AgentPermissions::Default)),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plain.claude().permission_mode.as_str(),
+                plain.claude().disallowed_tools.len()
+            ),
+            ("", 0)
+        );
+        let read_only = resolved(
+            &settings,
+            &recording(None, Some(AgentPermissions::ReadOnly)),
+        )
+        .unwrap();
+        assert!(read_only.claude().read_only.is_some());
+    }
+
+    #[test]
+    fn a_permission_mode_named_wins_over_the_permissions() {
+        let mut asked = recording(Some("careful"), Some(AgentPermissions::ReadOnly));
+        asked.permission_mode = Some("acceptEdits".into());
+        let context = resolved(&settings(), &asked).unwrap();
+        assert_eq!(context.claude().permission_mode, "acceptEdits");
+    }
+
+    #[test]
+    fn the_program_the_work_host_is_told_of_stands_in_for_a_launch_naming_none() {
+        let mut asked = recording(None, None);
+        asked.program = Some("/fake/claude".into());
+        let context = resolved(&settings(), &asked).unwrap();
+        assert_eq!(context.launch.command, ["/fake/claude"]);
     }
 
     #[test]

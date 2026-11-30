@@ -1,7 +1,7 @@
 //! `adroit-server driver <codex|pi|claude|opencode> --dir <dir> [--model <model>] [--program <agent>] [--first <n>] [--resume <conversation>] [--permission-mode <mode>] [--arg <arg>]... [--mcp <adroit>] [--instructions <text>]`:
 //! one session's driver, as the keeper runs it.
 //!
-//! `--arg` hands its value to the agent after the driver's own arguments,
+//! `--arg` hands its value to the agent ahead of the driver's own arguments,
 //! once for each; `--mcp` names the adroit whose `mcp` serves Adroit's MCP
 //! server to Claude Code; `--instructions` is what Codex's thread is told
 //! after the developer instructions Codex is configured with.

@@ -38,7 +38,7 @@ fn session(
 }
 
 #[tokio::test]
-async fn the_arguments_given_follow_the_app_server_subcommand() {
+async fn the_arguments_given_come_ahead_of_the_app_server_subcommand() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("codex");
     std::fs::write(
@@ -70,7 +70,7 @@ async fn the_arguments_given_follow_the_app_server_subcommand() {
     .expect("codex started");
     assert_eq!(
         args.trim_end(),
-        "app-server -c mcp_servers.adroit.enabled=true"
+        "-c mcp_servers.adroit.enabled=true app-server"
     );
     driving.abort();
 }

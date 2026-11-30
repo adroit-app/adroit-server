@@ -24,7 +24,7 @@ const A: &str = "3f8b2d6a-7e1c-4d95-b0a4-6e2c8f1a3d57";
 /// once, and writes down beside itself, under its process id, how it was
 /// started, its environment and every line it was sent.
 const APP_SERVER: &str = r#"#!/bin/sh
-test "$1" = app-server || exit 2
+case " $* " in *" app-server "*) ;; *) exit 2 ;; esac
 log="$(dirname "$0")/codex-$$"
 env > "$log.env"
 printf '%s\n' "$*" > "$log.args"
@@ -756,4 +756,87 @@ async fn reply_list(stream: &mut adroit_link::Stream) -> SessionsReply {
         .unwrap()
         .expect("a reply");
     serde_json::from_slice(&message).unwrap()
+}
+
+#[test]
+fn a_start_runs_its_agent_under_the_profile_and_with_the_permissions_it_names() {
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let settings = root.join("config/adroit/settings.toml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        "[[profiles]]\nid = \"claude\"\nagent = \"claude\"\n\n[[profiles]]\nid = \"careful\"\nagent = \"claude\"\n[profiles.launch.env]\nMARK = \"careful\"\n[profiles.claude]\npermission_mode = \"plan\"\n",
+    )
+    .unwrap();
+    // A Claude Code that writes down how it was started, then waits.
+    let claude = root.join("claude");
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{0}/claude.args.tmp'\nenv > '{0}/claude.env'\nmv '{0}/claude.args.tmp' '{0}/claude.args'\nexec sleep 60\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let endpoint = Endpoint(
+        isolated(root)
+            .args(["remote", "gateway", "--listen", "127.0.0.1:0"])
+            .env("ADROIT_CLAUDE", &claude)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let dir = root.to_string_lossy();
+        let mut session = link.open(format!("session/{C1}")).unwrap();
+        ask(
+            &session,
+            serde_json::json!({
+                "op": "start", "id": "r1", "agent": "claude", "dir": dir, "profile": "careful",
+                "permissions": { "profile": "custom", "options": {
+                    "agent": "claude", "permission_mode": "acceptEdits", "disallowed_tools": ["Bash"] } },
+            }),
+        )
+        .await;
+        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r1".into() });
+        ask(
+            &session,
+            serde_json::json!({ "op": "prompt", "id": "r2", "text": "hello" }),
+        )
+        .await;
+        let args = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(args) = std::fs::read_to_string(root.join("claude.args")) {
+                    return args;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("claude started");
+        assert!(args.contains("--permission-mode acceptEdits"), "{args}");
+        assert!(!args.contains("--permission-mode plan"), "{args}");
+        assert!(args.contains("--disallowedTools Bash"), "{args}");
+        let env = std::fs::read_to_string(root.join("claude.env")).unwrap();
+        assert!(env.lines().any(|line| line == "MARK=careful"), "{env}");
+        let listed = listed(&link).await;
+        assert_eq!(listed[0].profile.as_deref(), Some("careful"));
+
+        // A profile that is not defined starts nothing.
+        let mut refused = link.open(format!("session/{C2}")).unwrap();
+        ask(
+            &refused,
+            serde_json::json!({ "op": "start", "id": "r3", "agent": "claude", "dir": dir, "profile": "gone" }),
+        )
+        .await;
+        match answer(&mut refused).await {
+            SessionReply::Failed { error, .. } => assert!(error.contains("gone"), "{error}"),
+            other => panic!("{other:?}"),
+        }
+    });
+    drop(endpoint);
 }

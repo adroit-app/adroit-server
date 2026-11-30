@@ -79,6 +79,25 @@ impl AgentAdapter for Codex {
         ]
     }
 
+    // The app server takes its configuration as the interface does, as
+    // overrides of its own, which every thread it starts or resumes runs in.
+    fn driven_args(&self, context: &AgentContext) -> Result<Vec<String>, String> {
+        let options = context.codex();
+        let mut args = Vec::new();
+        for (key, value) in [
+            ("model", &options.model),
+            ("model_reasoning_effort", &options.reasoning_effort),
+            ("approval_policy", &options.approval_policy),
+            ("sandbox_mode", &options.sandbox_mode),
+        ] {
+            if !value.trim().is_empty() {
+                let value = serde_json::to_string(value.trim()).expect("a string serializes");
+                args.extend(["-c".into(), format!("{key}={value}")]);
+            }
+        }
+        Ok(args)
+    }
+
     fn deliver(
         &self,
         context: AgentContext,
