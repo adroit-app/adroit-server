@@ -166,6 +166,21 @@ impl Delegating {
         })
     }
 
+    /// The folder of its own the scratch session `id` runs in, under the
+    /// scratch folder the user's settings name.
+    pub async fn scratch(&self, id: &str) -> Result<PathBuf, String> {
+        let settings = self.settings().await?;
+        let root = self
+            .within(|| crate::settings::scratch_folder(&settings, &crate::paths::home()))
+            .await;
+        crate::scratch::own_dir(&root, id).map_err(|error| {
+            format!(
+                "cannot make the scratch folder {}: {error}",
+                root.join(id).display()
+            )
+        })
+    }
+
     /// Records that the session `id` ended, if it was recorded at all.
     pub async fn end(&self, id: SessionId) {
         let ended = with_store(&self.root, move |store| match store.session(id)? {

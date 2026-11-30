@@ -703,10 +703,21 @@ impl Sessions {
                     permissions,
                     scratch,
                 } => {
-                    if scratch {
-                        let _ = send(&sender, &not_served(request, "scratch")).await;
-                        continue;
-                    }
+                    let dir = match (scratch, &self.delegating) {
+                        (false, _) => dir,
+                        (true, Some(delegating)) => match delegating.scratch(&id).await {
+                            Ok(dir) => dir.to_string_lossy().into_owned(),
+                            Err(error) => {
+                                let _ = send(&sender, &SessionReply::Failed { id: request, error })
+                                    .await;
+                                continue;
+                            }
+                        },
+                        (true, None) => {
+                            let _ = send(&sender, &not_served(request, "scratch")).await;
+                            continue;
+                        }
+                    };
                     let profile = match profile
                         .as_deref()
                         .map(str::parse::<adroit_model::profile::ProfileId>)

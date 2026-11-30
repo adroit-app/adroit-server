@@ -14,6 +14,16 @@ pub fn start_dir(worktree: &Path, root: &Path) -> io::Result<PathBuf> {
     Ok(worktree.to_path_buf())
 }
 
+/// The folder of its own the scratch session `session` runs in under the
+/// scratch folder `root`, made with it, readable by its user alone; the one
+/// it had for a session started again.
+pub fn own_dir(root: &Path, session: &str) -> io::Result<PathBuf> {
+    let dir = root.join(session);
+    std::fs::create_dir_all(root)?;
+    adroit_sys::fs::private_dir(&dir)?;
+    Ok(dir)
+}
+
 /// Whether a session working in `dir` is a scratch session: one in the
 /// scratch folder `root` or below it.
 pub fn holds(root: &Path, dir: &Path) -> bool {
@@ -47,6 +57,18 @@ mod tests {
             PathBuf::from("/w/api")
         );
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_scratch_session_of_its_own_runs_in_a_folder_named_for_it_kept_when_it_starts_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("scratch");
+        let dir = own_dir(&root, "s1").unwrap();
+        std::fs::write(dir.join("notes"), "kept").unwrap();
+        assert_eq!(own_dir(&root, "s1").unwrap(), dir);
+        assert_eq!(dir, root.join("s1"));
+        assert!(holds(&root, &dir));
+        assert_eq!(std::fs::read_to_string(dir.join("notes")).unwrap(), "kept");
     }
 
     #[test]

@@ -508,22 +508,6 @@ fn a_new_session_whose_id_is_no_uuid_is_refused_and_runs_no_agent() {
             }
         }
         assert!(listed(&link).await.is_empty());
-        // What this server does not serve yet is refused as such.
-        let mut later = link.open(format!("session/{S1}")).unwrap();
-        for (asked, request) in [
-            (
-                "scratch",
-                serde_json::json!({ "op": "start", "id": "r2", "agent": "codex", "dir": dir, "scratch": true }),
-            ),
-        ] {
-            ask(&later, request).await;
-            match reply(&mut later).await {
-                SessionReply::Failed { error, .. } => {
-                    assert!(error.contains("not served yet"), "{asked}: {error}")
-                }
-                other => panic!("{asked}: {other:?}"),
-            }
-        }
     });
     assert!(faked(root).is_empty());
     drop(endpoint);
@@ -837,6 +821,41 @@ fn a_start_runs_its_agent_under_the_profile_and_with_the_permissions_it_names() 
             SessionReply::Failed { error, .. } => assert!(error.contains("gone"), "{error}"),
             other => panic!("{other:?}"),
         }
+    });
+    drop(endpoint);
+}
+
+#[test]
+fn a_scratch_session_runs_in_a_folder_of_its_own_under_the_scratch_folder_and_is_told_so() {
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, APP_SERVER).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let endpoint = Endpoint::start(root, &codex);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let mut session = link.open(format!("session/{S1}")).unwrap();
+        ask(
+            &session,
+            serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": "", "scratch": true }),
+        )
+        .await;
+        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r1".into() });
+        let listed = listed(&link).await;
+        let dir = PathBuf::from(&listed[0].dir);
+        assert_eq!(dir.file_name().unwrap(), S1, "{dir:?}");
+        assert!(dir.is_dir(), "{dir:?}");
+        assert!(dir.starts_with(root), "{dir:?}");
+        let thread = sent(root, "\"thread/start\"").await;
+        let started = thread
+            .sent
+            .lines()
+            .find(|line| line.contains("\"thread/start\""))
+            .unwrap();
+        assert!(started.contains("scratch folder"), "{started}");
+        assert!(started.contains(&*dir.to_string_lossy()), "{started}");
     });
     drop(endpoint);
 }
