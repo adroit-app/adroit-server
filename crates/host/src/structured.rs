@@ -473,6 +473,14 @@ impl Sessions {
         });
     }
 
+    /// How many sessions have a turn in flight while their drivers run.
+    pub fn at_work(&self) -> usize {
+        let logs: Vec<Arc<Log>> = self.logs.lock().unwrap().values().cloned().collect();
+        logs.iter()
+            .filter(|log| log.running.load(Ordering::Relaxed) && log.working())
+            .count()
+    }
+
     /// The id of the driven session delegation knows as `record`, when it is
     /// one.
     pub fn driven(&self, record: adroit_model::SessionId) -> Option<String> {
@@ -1389,6 +1397,26 @@ mod tests {
         let id = adroit_model::SessionId::new().to_string();
         let failed = sessions.open(&id, opening).await.unwrap_err();
         assert_eq!(failed.stage, crate::starting::Stage::NotStarted);
+    }
+
+    #[test]
+    fn the_sessions_at_work_are_those_whose_driver_runs_a_turn() {
+        let state = tempfile::tempdir().unwrap();
+        let sessions = Sessions::new(
+            Client::new(state.path().join("keeper.sock")),
+            "/bin/adroit".into(),
+            HashMap::new(),
+            None,
+        );
+        let event = |seq, kind| SessionEvent { seq, at: 0, kind };
+        let (working, idle, ended) = (sessions.log("a"), sessions.log("b"), sessions.log("c"));
+        for log in [&working, &idle, &ended] {
+            log.push(event(1, EventKind::TurnStarted { turn: "t".into() }));
+        }
+        idle.push(event(2, EventKind::TurnEnded { turn: "t".into(), usage: None }));
+        working.set_running(true);
+        idle.set_running(true);
+        assert_eq!(sessions.at_work(), 1);
     }
 
     #[test]

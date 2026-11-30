@@ -642,8 +642,28 @@ async fn delegation() {
     }
     tokio::join!(
         crate::structured::serve(sessions.clone()),
-        sessions.clone().deliver()
+        sessions.clone().deliver(),
+        keep_awake(&sessions),
     );
+}
+
+/// How often whether a driven session works is looked at, well within the
+/// minutes idle sleep waits.
+const AWAKE_EVERY: Duration = Duration::from_secs(5);
+
+/// Keeps the machine from idle sleep while one of `sessions` has a turn in
+/// flight and the settings let it, for as long as the future is polled.
+async fn keep_awake(sessions: &crate::structured::Sessions) {
+    use crate::awake::{Assertion, Keeper};
+    let keeper = Keeper::new(|| Assertion::take(crate::awake::NAME));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let keeper = keeper.watching(Assertion::look);
+    let mut keeper = keeper;
+    loop {
+        let keep_awake = crate::settings::load().keep_awake;
+        keeper.keep(crate::awake::wanted(sessions.at_work(), keep_awake));
+        tokio::time::sleep(AWAKE_EVERY).await;
+    }
 }
 
 /// Serve as the work host at `socket` until asked to stop: the work, read

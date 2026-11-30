@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use adroit_term::Daemon;
 
-use crate::awake::{self, Assertion, Keeper};
 use crate::cli::DaemonCommand;
 use crate::paths::state_dir;
 use crate::standing::{SAY_AGAIN, build, keep_saying, say_when_listening};
@@ -100,8 +99,7 @@ pub fn agent_env() -> Vec<(String, String)> {
     env
 }
 
-/// How often the daemon counts what runs and reads whether to keep the machine
-/// awake: well within the minutes idle sleep waits.
+/// How often the daemon counts the programs it runs that still run.
 const AWAKE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `adroit daemon`: serve sessions at the socket until stopped, or stop or
@@ -160,10 +158,6 @@ pub fn cli(asked: DaemonCommand) -> i32 {
 }
 
 fn serve(rt: &tokio::runtime::Runtime) -> adroit_term::Result<()> {
-    let keeper = Keeper::new(|| Assertion::take(awake::NAME));
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let keeper = keeper.watching(Assertion::look);
-    let mut keeper = keeper;
     rt.block_on(async {
         crate::environment::spawn(async {
             let daemon = daemon();
@@ -184,38 +178,8 @@ fn serve(rt: &tokio::runtime::Runtime) -> adroit_term::Result<()> {
                 () = published => {}
             }
         });
-        let monitor = async {
-            loop {
-                if let Ok(sessions) = daemon().sessions().await {
-                    let mut counts = std::collections::BTreeMap::new();
-                    for session in sessions.into_iter().filter(|s| !s.exited) {
-                        let scope =
-                            adroit_term::tags::value(&session.tags, crate::environment::TAG);
-                        *counts.entry(scope).or_insert(0) += 1;
-                    }
-                    keeper.keep(awake::environments_wanted(&counts, |scope| {
-                        let Some(scope) = scope else {
-                            return crate::settings::load().keep_awake;
-                        };
-                        if !adroit_model::paths::is_instance(scope) {
-                            return true;
-                        }
-                        let file = adroit_model::paths::instance_state()
-                            .join("environments")
-                            .join(scope)
-                            .join("config/settings.toml");
-                        crate::settings::Settings::read(&crate::config::file(&file))
-                            .map_or(true, |settings| settings.keep_awake)
-                    }));
-                }
-                tokio::time::sleep(AWAKE_EVERY).await;
-            }
-        };
         let service_socket = socket();
-        tokio::select! {
-            result = Daemon::serve(&service_socket, AWAKE_EVERY, |_| {}) => result,
-            () = monitor => unreachable!(),
-        }
+        Daemon::serve(&service_socket, AWAKE_EVERY, |_| {}).await
     })
 }
 

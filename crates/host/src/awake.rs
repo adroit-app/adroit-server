@@ -1,23 +1,13 @@
-//! Keeping the machine from idle sleep while the daemon runs a session or a
-//! shell, so they go on with the display off.
+//! Keeping the machine from idle sleep while a driven session works, so it
+//! goes on with the display off.
 
 /// What the assertion is called where the system lists them, as in
 /// `pmset -g assertions`, `powercfg /requests` or `systemd-inhibit --list`.
 pub const NAME: &str = "adroit: sessions are running";
 
-/// Whether the machine is to be kept awake, with `running` sessions and terminals
-/// whose programs still run.
+/// Whether the machine is to be kept awake, with `running` sessions at work.
 pub fn wanted(running: usize, keep_awake: bool) -> bool {
     keep_awake && running > 0
-}
-
-pub fn environments_wanted(
-    running: &std::collections::BTreeMap<Option<String>, usize>,
-    preference: impl Fn(Option<&str>) -> bool,
-) -> bool {
-    running
-        .iter()
-        .any(|(scope, count)| wanted(*count, preference(scope.as_deref())))
 }
 
 /// Holds what `take` gives, dropping it to let go, while it is wanted.
@@ -682,21 +672,3 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod environment_tests {
-    use super::*;
-    #[test]
-    fn only_environments_with_running_work_contribute_their_awake_preference() {
-        let work_only = [(Some("work".to_string()), 1)].into_iter().collect();
-        assert!(!environments_wanted(&work_only, |scope| scope.is_none()));
-        let mixed = [
-            (Some("work".to_string()), 1),
-            (Some("personal".to_string()), 1),
-        ]
-        .into_iter()
-        .collect();
-        assert!(environments_wanted(&mixed, |scope| scope == Some("personal")));
-        let ended = [(Some("personal".to_string()), 0)].into_iter().collect();
-        assert!(!environments_wanted(&ended, |_| true));
-    }
-}
