@@ -152,12 +152,19 @@ impl Log {
 
     fn summary(&self) -> Option<SessionSummary> {
         let (agent, dir) = self.started.lock().unwrap().clone()?;
+        let kept = self.kept.lock().unwrap().clone();
         Some(SessionSummary {
             id: self.id.clone(),
             agent,
             dir,
             name: self.name.lock().unwrap().clone(),
             conversation: self.conversation(),
+            code: kept.as_ref().map(|kept| kept.code.to_string()),
+            parent: kept
+                .as_ref()
+                .and_then(|kept| kept.parent_code.as_ref())
+                .map(ToString::to_string),
+            profile: kept.and_then(|kept| kept.profile),
             running: self.running.load(Ordering::Relaxed),
             working: self.working(),
             waiting: self.waiting(),
@@ -566,7 +573,19 @@ impl Sessions {
                     resume,
                     name,
                     permission_mode,
+                    profile,
+                    permissions,
+                    scratch,
                 } => {
+                    let unserved = [
+                        (profile.is_some(), "profile"),
+                        (permissions.is_some(), "permissions"),
+                        (scratch, "scratch"),
+                    ];
+                    if let Some((_, what)) = unserved.iter().find(|(asked, _)| *asked) {
+                        let _ = send(&sender, &not_served(request, what)).await;
+                        continue;
+                    }
                     if name.is_some() {
                         *log.name.lock().unwrap() = name;
                     }
@@ -597,6 +616,19 @@ impl Sessions {
                         Err(error) => SessionReply::Failed { id: request, error },
                     };
                     let _ = send(&sender, &reply).await;
+                }
+                SessionRequest::Rename { id: request, .. } => {
+                    let _ = send(&sender, &not_served(request, "rename")).await;
+                }
+                SessionRequest::Forget { id: request } => {
+                    let _ = send(&sender, &not_served(request, "forget")).await;
+                }
+                SessionRequest::Prompt {
+                    id: request,
+                    images,
+                    ..
+                } if !images.is_empty() => {
+                    let _ = send(&sender, &not_served(request, "images")).await;
                 }
                 SessionRequest::Subscribe { from } => {
                     if let Some(old) = forwarding.take() {

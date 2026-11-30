@@ -193,7 +193,9 @@ impl Codex {
         let mut step = Step::default();
         let in_flight = self.turn.is_some() || self.starting;
         match request {
-            SessionRequest::Prompt { id, text, delivery } => match (&self.turn, delivery) {
+            SessionRequest::Prompt {
+                id, text, delivery, ..
+            } => match (&self.turn, delivery) {
                 _ if !in_flight => self.start_turn(&mut step, id, &text),
                 (Some(turn), Some(Delivery::Steer)) => {
                     let (thread, turn) = (self.thread.clone(), turn.clone());
@@ -245,6 +247,8 @@ impl Codex {
                 }),
             },
             SessionRequest::Start { id, .. }
+            | SessionRequest::Rename { id, .. }
+            | SessionRequest::Forget { id }
             | SessionRequest::Stop { id }
             | SessionRequest::Tui { id } => {
                 step.out.push(Said::Done { id });

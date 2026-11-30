@@ -201,6 +201,8 @@ impl OpenCode {
                 }
             }
             SessionRequest::Start { id, .. }
+            | SessionRequest::Rename { id, .. }
+            | SessionRequest::Forget { id }
             | SessionRequest::Stop { id }
             | SessionRequest::Tui { id } => step.out.push(Said::Done { id }),
             SessionRequest::Subscribe { .. } => {}

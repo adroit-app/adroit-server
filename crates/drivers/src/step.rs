@@ -55,6 +55,8 @@ impl Answers {
             | SessionRequest::Interrupt { id }
             | SessionRequest::Answer { id, .. }
             | SessionRequest::Start { id, .. }
+            | SessionRequest::Rename { id, .. }
+            | SessionRequest::Forget { id }
             | SessionRequest::Stop { id }
             | SessionRequest::Tui { id } => Some(id.clone()),
             SessionRequest::Subscribe { .. } => None,

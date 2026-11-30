@@ -279,13 +279,6 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(parent) = new.parent
-            && session(&transaction, parent)?
-                .ok_or_else(|| Error::new(Code::NotFound, "the opening session is unknown"))?
-                .ended
-        {
-            return Err(Error::new(Code::Refused, "the opening session has ended"));
-        }
         let token = format!("{}{}", SessionId::new(), SessionId::new());
         if session(&transaction, id)?.is_some() {
             transaction.execute(

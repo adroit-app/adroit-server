@@ -319,8 +319,10 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
         assert_eq!(listed[0].agent, "codex");
         assert_eq!(listed[0].conversation.as_deref(), Some("th"));
         assert!(listed[0].running && !listed[0].working);
-        events
+        assert!(listed[0].code.is_some(), "{listed:?}");
+        (events, listed[0].code.clone())
     });
+    let (first, code) = first;
     assert!(
         first.contains(&EventKind::MessageDelta {
             message: "m1".into(),

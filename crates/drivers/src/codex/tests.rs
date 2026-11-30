@@ -55,6 +55,7 @@ fn a_prompt_asked_before_the_thread_started_is_sent_once_it_has() {
         id: "r1".into(),
         text: "hello".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert!(early.to_agent.is_empty());
     let step = codex.message(json!({ "id": first.to_agent[0]["id"], "result": {} }));
@@ -72,6 +73,7 @@ fn a_turn_s_messages_and_usage_become_the_session_s_events() {
         id: "r1".into(),
         text: "fix it".into(),
         delivery: None,
+        images: Vec::new(),
     });
     let done = codex
         .message(json!({ "id": sent.to_agent[0]["id"], "result": { "turn": { "id": "t1" } } }));
@@ -215,6 +217,7 @@ fn a_follow_up_waits_for_the_turn_in_flight_and_a_steer_goes_into_it() {
         id: "s".into(),
         text: "and the docs".into(),
         delivery: Some(Delivery::Steer),
+        images: Vec::new(),
     });
     assert_eq!(steer.to_agent[0]["method"], "turn/steer");
     assert_eq!(steer.to_agent[0]["params"]["expectedTurnId"], "t1");
@@ -222,6 +225,7 @@ fn a_follow_up_waits_for_the_turn_in_flight_and_a_steer_goes_into_it() {
         id: "f".into(),
         text: "then push".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert!(later.to_agent.is_empty());
     assert!(matches!(&events(&later)[0], EventKind::Queued { id, .. } if id == "f"));
@@ -267,12 +271,14 @@ fn a_prompt_sent_again_under_its_id_starts_no_second_turn() {
         id: "r1".into(),
         text: "once".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert_eq!(first.to_agent.len(), 1);
     let again = codex.request(SessionRequest::Prompt {
         id: "r1".into(),
         text: "once".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert_eq!(again, Step::default(), "still in flight");
     codex.message(json!({ "id": first.to_agent[0]["id"], "result": {} }));
@@ -280,6 +286,7 @@ fn a_prompt_sent_again_under_its_id_starts_no_second_turn() {
         id: "r1".into(),
         text: "once".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert!(answered.to_agent.is_empty());
     assert_eq!(answered.out, [Said::Done { id: "r1".into() }]);
@@ -292,12 +299,14 @@ fn a_prompt_while_a_turn_is_starting_waits_for_it() {
         id: "a".into(),
         text: "first".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert_eq!(first.to_agent.len(), 1);
     let second = codex.request(SessionRequest::Prompt {
         id: "b".into(),
         text: "second".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert!(second.to_agent.is_empty());
     assert!(matches!(&events(&second)[0], EventKind::Queued { id, .. } if id == "b"));
@@ -310,6 +319,7 @@ fn a_thread_that_does_not_start_fails_the_prompts_waiting_for_it_and_those_after
         id: "early".into(),
         text: "x".into(),
         delivery: None,
+        images: Vec::new(),
     });
     let step = codex.message(json!({ "id": first.to_agent[0]["id"], "result": {} }));
     let failed =
@@ -324,6 +334,7 @@ fn a_thread_that_does_not_start_fails_the_prompts_waiting_for_it_and_those_after
         id: "later".into(),
         text: "y".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert!(
         matches!(&later.out[0], Said::Failed { id, error } if id == "later" && error.contains("no login"))
@@ -337,11 +348,13 @@ fn a_turn_that_does_not_start_lets_the_next_prompt_go() {
         id: "a".into(),
         text: "first".into(),
         delivery: None,
+        images: Vec::new(),
     });
     codex.request(SessionRequest::Prompt {
         id: "b".into(),
         text: "second".into(),
         delivery: None,
+        images: Vec::new(),
     });
     let refused =
         codex.message(json!({ "id": first.to_agent[0]["id"], "error": { "message": "busy" } }));

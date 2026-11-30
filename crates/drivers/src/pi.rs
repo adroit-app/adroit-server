@@ -63,7 +63,9 @@ impl Pi {
     fn carry_out(&mut self, request: SessionRequest) -> Step {
         let mut step = Step::default();
         match request {
-            SessionRequest::Prompt { id, text, delivery } => {
+            SessionRequest::Prompt {
+                id, text, delivery, ..
+            } => {
                 let command = match (self.running, delivery) {
                     (false, _) => {
                         self.running = true;
@@ -113,6 +115,8 @@ impl Pi {
                 }),
             },
             SessionRequest::Start { id, .. }
+            | SessionRequest::Rename { id, .. }
+            | SessionRequest::Forget { id }
             | SessionRequest::Stop { id }
             | SessionRequest::Tui { id } => step.out.push(Said::Done { id }),
             SessionRequest::Subscribe { .. } => {}

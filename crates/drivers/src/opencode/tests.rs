@@ -34,6 +34,7 @@ fn a_session_is_made_first_and_a_prompt_asked_before_is_sent_once_it_is() {
         id: "r1".into(),
         text: "hi".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert!(early.to_agent.is_empty());
     let made = opencode.message(response(&first.to_agent[0], 200, json!({ "id": "ses_1" })));
@@ -53,6 +54,7 @@ fn a_turn_s_messages_tools_and_usage_become_events_and_other_sessions_are_left_o
         id: "r1".into(),
         text: "ls".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert_eq!(
         opencode
@@ -191,11 +193,13 @@ fn a_follow_up_waits_for_idle_and_an_abort_ends_the_turn_as_interrupted() {
         id: "a".into(),
         text: "first".into(),
         delivery: None,
+        images: Vec::new(),
     });
     let later = opencode.request(SessionRequest::Prompt {
         id: "b".into(),
         text: "second".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert!(later.to_agent.is_empty());
     let abort = opencode.request(SessionRequest::Interrupt { id: "i".into() });
@@ -223,6 +227,7 @@ fn a_session_the_server_would_not_make_fails_the_prompts_waiting() {
         id: "r".into(),
         text: "x".into(),
         delivery: None,
+        images: Vec::new(),
     });
     let failed = opencode.message(response(
         &first.to_agent[0],
@@ -243,6 +248,7 @@ fn a_session_resuming_an_opencode_session_makes_none_and_tells_it() {
         id: "r".into(),
         text: "again".into(),
         delivery: None,
+        images: Vec::new(),
     });
     assert_eq!(
         sent.to_agent[0]["http"]["path"],

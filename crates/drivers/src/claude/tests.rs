@@ -15,6 +15,7 @@ fn prompt(id: &str, text: &str) -> SessionRequest {
         id: id.into(),
         text: text.into(),
         delivery: None,
+        images: Vec::new(),
     }
 }
 
