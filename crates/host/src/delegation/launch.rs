@@ -8,9 +8,6 @@ use std::{
 use adroit_model::{Agent, SessionId};
 use serde_json::json;
 
-/// The development channel Claude Code loads Adroit's MCP server as.
-pub const CLAUDE_CHANNEL: &str = "server:adroit";
-
 pub const TOKEN_ENV: &str = "ADROIT_DELEGATION_TOKEN";
 pub const ROOT_ENV: &str = "ADROIT_DELEGATION_ROOT";
 
@@ -67,21 +64,8 @@ impl Delegation {
 
     pub fn args(&self, agent: Agent, program: &Path) -> Vec<String> {
         match agent {
-            Agent::Claude => vec![
-                "--mcp-config".into(),
-                json!({"mcpServers":{"adroit":{
-                    "type":"stdio", "command": program, "args":["mcp","--channel"],
-                    "env":{
-                        TOKEN_ENV: format!("${{{TOKEN_ENV}}}"),
-                        ROOT_ENV: format!("${{{ROOT_ENV}}}"),
-                    }
-                }}})
-                .to_string(),
-                "--dangerously-load-development-channels".into(),
-                CLAUDE_CHANNEL.into(),
-                "--allowedTools".into(),
-                TOOLS.into(),
-            ],
+            // Its driver writes Claude Code's MCP configuration itself.
+            Agent::Claude => Vec::new(),
             // Pi has no flag for a server of one run; the extension adroit loads
             // into it registers adroit's, for a session that carries its credential.
             Agent::Pi => Vec::new(),
@@ -166,28 +150,6 @@ pub fn naming(name: &str) -> String {
          Call it again only when the work turns to something else entirely."
     )
 }
-
-/// What the agent is told once its conversation was cleared, `name` being
-/// its session's: the work the name says has ended with the conversation.
-pub fn naming_after_clear(name: &str) -> String {
-    format!(
-        "The conversation was cleared, so the name `{name}` Adroit shows for this session is of the work before. \
-         Once you have answered the next prompt, call `rename_session` with a few words saying what this session now works on, in the language the user writes in."
-    )
-}
-
-/// What the agent is told as each prompt arrives, `name` being its
-/// session's: a reminder to weigh, not a call to make.
-pub fn naming_at_prompt(name: &str) -> String {
-    format!(
-        "Adroit shows this session as `{name}`. \
-         If it does not say what the work is, or this prompt turns the work elsewhere, call `rename_session` once you have answered; otherwise keep the name."
-    )
-}
-
-/// What the agent is told as each prompt arrives while nothing is on its
-/// timeline.
-pub const TIMELINE_AT_PROMPT: &str = "Your timeline is empty: if this prompt asks for work of several steps, record its plan with `timeline_tasks` before you start.";
 
 const SCRATCH: &str = "\
 You run in Adroit's scratch folder, which every scratch session shares, for talk that belongs to no project; keep what you write here small. \
@@ -298,16 +260,6 @@ mod tests {
                 .environment()
                 .contains(&(TOKEN_ENV.into(), "secret".into()))
         );
-    }
-
-    #[test]
-    fn claude_code_loads_adroit_s_server_as_its_channel() {
-        let args = delegation(None).args(Agent::Claude, Path::new("/bin/adroit"));
-        let channel = args
-            .iter()
-            .position(|arg| arg == "--dangerously-load-development-channels")
-            .unwrap();
-        assert_eq!(args[channel + 1], CLAUDE_CHANNEL);
     }
 
     #[test]

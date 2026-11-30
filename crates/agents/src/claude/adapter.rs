@@ -189,9 +189,6 @@ impl AgentAdapter for Claude {
         let options = options(&context.claude());
         super::start_args(name, conversation, &options, prompt)
     }
-    fn integration_args(&self, program: &Path, state: &Path) -> Vec<String> {
-        super::plugin::args(program, &state.join("plugin"))
-    }
     fn environment(&self) -> Vec<(String, String)> {
         super::ENV
             .iter()

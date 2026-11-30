@@ -111,46 +111,6 @@ pub(super) async fn close(context: &Context, caller: &Session) -> Result<Value> 
     answer(protocol::Closing { closing: true })
 }
 
-/// What the caller's agent is told as a prompt arrives or once its
-/// conversation was cleared: of its session's name, and, while nothing is on
-/// its timeline, to record the plan of its work there. Nothing when neither
-/// applies.
-pub(super) async fn prompted(context: &Context, caller: &Session, cleared: bool) -> Result<Value> {
-    let naming = naming(context, caller, cleared).await?;
-    let code = caller.code.clone();
-    let empty = context
-        .call(move |store| store.timeline_of(&code))
-        .await?
-        .is_empty();
-    let timeline = empty.then(|| crate::delegation::launch::TIMELINE_AT_PROMPT.to_owned());
-    let note = match (naming, timeline) {
-        (Some(naming), Some(timeline)) => Some(format!("{naming}\n\n{timeline}")),
-        (naming, timeline) => naming.or(timeline),
-    };
-    answer(protocol::Note { note })
-}
-
-/// What the caller's agent is told of its session's name: once its
-/// conversation was cleared, that the name is of the work before, even one
-/// a person gave, which a clear hands back to the agent; as each prompt
-/// arrives, to weigh the name against the work. Nothing while renaming is
-/// switched off, or at a prompt while a person's name stands.
-async fn naming(context: &Context, caller: &Session, cleared: bool) -> Result<Option<String>> {
-    if !context.settings()?.rename_sessions {
-        return Ok(None);
-    }
-    if cleared {
-        if caller.name_given {
-            let id = caller.id;
-            context.call(move |store| store.hand_back_name(id)).await?;
-        }
-        return Ok(Some(crate::delegation::launch::naming_after_clear(
-            &caller.name,
-        )));
-    }
-    Ok((!caller.name_given).then(|| crate::delegation::launch::naming_at_prompt(&caller.name)))
-}
-
 pub(super) async fn start(
     context: &Context,
     caller: &Session,

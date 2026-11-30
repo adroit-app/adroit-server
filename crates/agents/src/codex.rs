@@ -160,12 +160,6 @@ impl AgentAdapter for Codex {
     fn usage_url(&self) -> Option<&'static str> {
         Some("https://chatgpt.com/settings/usage")
     }
-    fn integration_args(&self, _program: &Path, _state: &Path) -> Vec<String> {
-        vec![
-            "-c".into(),
-            "tui.terminal_title=[\"app-name\",\"thread-id\"]".into(),
-        ]
-    }
     fn conversation_title(&self, title: &str) -> Option<String> {
         title
             .split_whitespace()
@@ -482,11 +476,6 @@ mod tests {
         assert_eq!(
             Codex.conversation_title("01234567-89ab-cdef-0123-456789abcdeg"),
             None
-        );
-        let args = Codex.integration_args(Path::new("/bin/adroit"), Path::new("/unused"));
-        assert_eq!(
-            args,
-            ["-c", "tui.terminal_title=[\"app-name\",\"thread-id\"]"]
         );
     }
 

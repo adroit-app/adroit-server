@@ -410,16 +410,6 @@ impl AgentAdapter for OpenCode {
         }
         args
     }
-
-    fn integration_args(&self, program: &Path, state: &Path) -> Vec<String> {
-        match plugin::install(program, &state.join("opencode")) {
-            Ok((plugin, skills)) => config_args(json!({
-                "plugins": [plugin],
-                "skills": [skills],
-            })),
-            Err(_) => Vec::new(),
-        }
-    }
 }
 
 /// Put adroit's permission rules in `config` after every other: the last

@@ -66,13 +66,6 @@ pub enum Command {
     Rename(Rename),
     /// End the caller's own session, once its user agreed.
     Close,
-    /// What the caller's agent is to weigh as a prompt arrives, or once its
-    /// conversation was cleared. Still read under its former name, which
-    /// hooks of an Adroit installed before send to a work host started since.
-    #[serde(alias = "naming")]
-    Prompted {
-        cleared: bool,
-    },
     /// Record changes to the caller's timeline.
     TimelineTasks(TimelineTasks),
     /// The caller's timeline as it stands.
@@ -82,9 +75,6 @@ pub enum Command {
     Delivered {
         id: MessageId,
     },
-    /// What the caller's agent asks the user, held for as long as the one
-    /// who tells of it stays connected.
-    Asking(super::questions::Asking),
 }
 
 impl Command {

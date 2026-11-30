@@ -20,7 +20,6 @@ pub mod metrics;
 pub mod models;
 mod past;
 pub mod places;
-pub(crate) mod plugin;
 pub mod subagents;
 mod transcript;
 pub mod usage;

@@ -375,120 +375,13 @@ async fn rpc_error<W: AsyncWrite + Unpin>(
     .await
 }
 
-/// What a Claude Code hook `event` is answered with: what the work host
-/// tells the agent as a prompt arrives or once the conversation was cleared;
-/// nothing for any other event, or while the work host cannot say.
-async fn hook(event: &Value, daemon: impl Daemon) -> Option<Value> {
-    let name = event["hook_event_name"].as_str()?;
-    if name == "PermissionRequest" {
-        return ask_the_user(event, daemon).await;
-    }
-    let cleared = match name {
-        "UserPromptSubmit" => false,
-        "SessionStart" if event["source"] == "clear" => true,
-        _ => return None,
-    };
-    let answer = daemon.ask(Command::Prompted { cleared }, None).await.ok()?;
-    let note = serde_json::from_value::<super::protocol::Note>(answer)
-        .ok()?
-        .note?;
-    Some(json!({"hookSpecificOutput": {"hookEventName": name, "additionalContext": note}}))
-}
-
-/// How long a hook waits before it tells a work host that went away again.
-const TELL_AGAIN: Duration = Duration::from_secs(2);
-
-/// Tells the work host what the agent asks the user, for as long as the agent
-/// keeps the hook, and the agent what it was decided as from outside, if it
-/// was. Claude Code shows the dialog meanwhile, but that of a
-/// subagent's only once the hook has returned, so one is told of nothing.
-async fn ask_the_user(event: &Value, daemon: impl Daemon) -> Option<Value> {
-    use super::questions::{Asking, Decision};
-    let tool = event["tool_name"].as_str()?;
-    if !event["agent_id"].is_null() {
-        return None;
-    }
-    let asking = Asking {
-        id: super::MessageId::new(),
-        tool: tool.to_owned(),
-        input: event["tool_input"].clone(),
-        dir: event["cwd"].as_str().map(String::from),
-    };
-    let decided = loop {
-        match daemon.ask(Command::Asking(asking.clone()), None).await {
-            Err(error) if error.code == Code::Storage => {}
-            // Answered otherwise, as by a work host that knows no questions.
-            answered => break answered.ok()?,
-        }
-        tokio::time::sleep(TELL_AGAIN).await;
-    };
-    let decision = match serde_json::from_value::<Decision>(decided).ok()? {
-        Decision::Allow { input: None } => json!({"behavior": "allow"}),
-        Decision::Allow { input: Some(input) } => {
-            json!({"behavior": "allow", "updatedInput": input})
-        }
-        Decision::Deny { message } => json!({
-            "behavior": "deny",
-            "message": message.unwrap_or_else(|| "The user denied this.".into()),
-        }),
-    };
-    Some(
-        json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}),
-    )
-}
-
-/// Ends once the process that started this one has gone, leaving no one to
-/// hand an answer to.
-async fn orphaned() {
-    #[cfg(unix)]
-    {
-        let parent = std::os::unix::process::parent_id();
-        while std::os::unix::process::parent_id() == parent {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
-    #[cfg(not(unix))]
-    std::future::pending::<()>().await;
-}
-
-/// `adroit mcp hook`: answers the hook event on standard input. It always
-/// succeeds, adding nothing when it cannot answer, as a failing hook would
-/// hold up the user's prompt.
-fn hook_cli() -> i32 {
-    use std::io::Read;
-    let mut input = String::new();
-    let event: Option<Value> = std::io::stdin()
-        .read_to_string(&mut input)
-        .ok()
-        .and_then(|_| serde_json::from_str(&input).ok());
-    let (Some(event), Ok(credential), Ok(root)) =
-        (event, std::env::var(TOKEN_ENV), std::env::var(ROOT_ENV))
-    else {
-        return 0;
-    };
-    let daemon = Socket::new(Path::new(&root), credential);
-    let answer = crate::cli::block_on(async {
-        tokio::select! {
-            answer = hook(&event, daemon) => answer,
-            () = orphaned() => None,
-        }
-    })
-    .ok()
-    .flatten();
-    if let Some(answer) = answer {
-        println!("{answer}");
-    }
-    0
-}
-
-/// `adroit mcp [--channel | hook]`. Returns the process exit code.
+/// `adroit mcp [--channel]`. Returns the process exit code.
 pub fn cli(args: &[String]) -> i32 {
     let channel = match args {
         [] => false,
         [flag] if flag == "--channel" => true,
-        [verb] if verb == "hook" => return hook_cli(),
         _ => {
-            eprintln!("usage: adroit mcp [--channel | hook]");
+            eprintln!("usage: adroit mcp [--channel]");
             return 2;
         }
     };
@@ -552,117 +445,12 @@ mod tests {
             }
             Ok(match command {
                 Command::Context => json!({"opened_by": null}),
-                Command::Next | Command::Asking(_) => {
-                    self.waiting.lock().unwrap().pop().unwrap_or(Value::Null)
-                }
+                Command::Next => self.waiting.lock().unwrap().pop().unwrap_or(Value::Null),
                 Command::Send(send) => json!({"sent_to": send.to}),
-                Command::Prompted { cleared } => json!({"note": format!("cleared={cleared}")}),
                 Command::Timeline => json!("(no tasks)\nline two"),
                 _ => Value::Null,
             })
         }
-    }
-
-    fn added(answer: Option<Value>) -> Option<(String, String)> {
-        let output = &answer?["hookSpecificOutput"];
-        Some((
-            output["hookEventName"].as_str()?.to_owned(),
-            output["additionalContext"].as_str()?.to_owned(),
-        ))
-    }
-
-    #[tokio::test]
-    async fn a_prompt_is_given_what_adroit_says_of_the_session_s_name() {
-        let answer = hook(
-            &json!({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}),
-            Fake::new(),
-        )
-        .await;
-        assert_eq!(
-            added(answer),
-            Some(("UserPromptSubmit".into(), "cleared=false".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cleared_conversation_is_told_its_session_s_name_is_of_the_work_before() {
-        let answer = hook(
-            &json!({"hook_event_name": "SessionStart", "source": "clear"}),
-            Fake::new(),
-        )
-        .await;
-        assert_eq!(
-            added(answer),
-            Some(("SessionStart".into(), "cleared=true".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_conversation_started_or_resumed_otherwise_is_told_nothing() {
-        for source in ["startup", "resume", "compact"] {
-            let daemon = Fake::new();
-            let event = json!({"hook_event_name": "SessionStart", "source": source});
-            assert_eq!(hook(&event, daemon.clone()).await, None, "{source}");
-            assert!(daemon.asked.lock().unwrap().is_empty(), "{source}");
-        }
-    }
-
-    #[tokio::test]
-    async fn what_the_agent_asks_is_decided_as_it_was_from_outside_and_by_no_hook() {
-        let daemon = Fake::new();
-        let event = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
-            "tool_input": {"command": "ls"}, "cwd": "/repo"});
-        assert_eq!(hook(&event, daemon.clone()).await, None);
-        assert_eq!(*daemon.asked.lock().unwrap(), ["asking"]);
-        for (decided, behaviour) in [
-            (
-                json!({"decision": "allow", "input": null}),
-                json!({"behavior": "allow"}),
-            ),
-            (
-                json!({"decision": "allow", "input": {"answers": {"a": "b"}}}),
-                json!({"behavior": "allow", "updatedInput": {"answers": {"a": "b"}}}),
-            ),
-            (
-                json!({"decision": "deny", "message": "no"}),
-                json!({"behavior": "deny", "message": "no"}),
-            ),
-        ] {
-            let daemon = Fake::new();
-            daemon.waiting.lock().unwrap().push(decided);
-            let answer = hook(&event, daemon).await.unwrap();
-            assert_eq!(
-                answer["hookSpecificOutput"],
-                json!({"hookEventName": "PermissionRequest", "decision": behaviour})
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn what_a_subagent_asks_is_not_told_as_its_dialog_would_wait_for_the_hook() {
-        let daemon = Fake::new();
-        let event = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
-            "tool_input": {"command": "ls"}, "agent_id": "a1"});
-        assert_eq!(hook(&event, daemon.clone()).await, None);
-        assert!(daemon.asked.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn what_the_agent_asks_is_told_again_once_the_work_host_is_back() {
-        let daemon = Fake::new();
-        *daemon.away.lock().unwrap() = 1;
-        let event = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
-            "tool_input": {}});
-        hook(&event, daemon.clone()).await;
-        assert_eq!(daemon.asked.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn nothing_is_added_while_the_work_host_cannot_be_reached() {
-        let daemon = Fake::new();
-        *daemon.away.lock().unwrap() = 1;
-        let event = json!({"hook_event_name": "UserPromptSubmit", "prompt": "hi"});
-        assert_eq!(hook(&event, daemon).await, None);
     }
 
     async fn exchange(daemon: Fake, channel: bool, lines: &[Value], wait: Duration) -> Vec<Value> {

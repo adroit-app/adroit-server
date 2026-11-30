@@ -762,10 +762,6 @@ mod tests {
     #[tokio::test]
     async fn unsupported_integrations_never_start_claude_for_codex() {
         let a = adapter(Agent::Codex);
-        assert!(
-            !a.integration_args(Path::new("/unused/adroit"), Path::new("/unused"))
-                .is_empty()
-        );
         assert!(a.environment().is_empty());
         assert!(
             a.history(

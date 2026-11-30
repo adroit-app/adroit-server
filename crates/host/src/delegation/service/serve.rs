@@ -6,14 +6,13 @@ use std::time::Duration;
 use adroit_model::timeline::Timeline;
 use adroit_model::{Agent, SessionId};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 
 use super::Context;
-use super::commands::{close, listed, prompted, record_timeline, rename, start};
+use super::commands::{close, listed, record_timeline, rename, start};
 use crate::delegation::{
     Code, Error, Kind, Message, Readiness, Result, Sender, Session,
     protocol::{self, Command, Request, Response, VERSION},
-    questions,
     store::Store,
 };
 
@@ -42,56 +41,10 @@ async fn reply(
     let mut read = BufReader::new(read);
     let frame = protocol::read_frame(&mut read).await?;
     let result = match serde_json::from_slice::<Request>(&frame) {
-        Ok(Request {
-            version: VERSION,
-            credential,
-            command: Command::Asking(asking),
-            ..
-        }) => {
-            // Waits as long as the user likes, which must not keep others out.
+        Ok(request) if request.version == VERSION => {
             drop(permit);
-            let caller = context
-                .call(move |store| store.authenticate(&credential))
-                .await?;
-            let Some((_waits, mut decided)) =
-                questions::hold(caller, asking, crate::delegation::now_ms())
-            else {
-                let refused = Response {
-                    version: VERSION,
-                    result: Err(Error::new(
-                        Code::Refused,
-                        "the session has too many questions waiting",
-                    )),
-                };
-                return protocol::write_frame(&mut write, &refused).await;
-            };
-            let gone = async {
-                while matches!(read.fill_buf().await, Ok(more) if !more.is_empty()) {
-                    let more = read.buffer().len();
-                    read.consume(more);
-                }
-            };
-            let decided = tokio::select! {
-                () = gone => return Ok(()),
-                decided = &mut decided => decided,
-            };
-            let Ok((decision, taken)) = decided else {
-                return Ok(());
-            };
-            protocol::write_frame(
-                &mut write,
-                &Response {
-                    version: VERSION,
-                    result: answer(decision),
-                },
-            )
-            .await?;
-            // The hook hangs up once it has read the decision.
-            let _ = read.fill_buf().await;
-            let _ = taken.send(Ok(()));
-            return Ok(());
+            dispatch(&context, request).await
         }
-        Ok(request) if request.version == VERSION => dispatch(&context, request).await,
         Ok(_) => Err(Error::new(Code::Invalid, "unsupported protocol version")),
         Err(error) => Err(Error::new(
             Code::Invalid,
@@ -139,7 +92,6 @@ async fn dispatch(context: &Context, request: Request) -> Result<Value> {
         Command::StartSession(start) => self::start(context, &caller, start).await,
         Command::Rename(asked) => rename(context, &caller, asked).await,
         Command::Close => close(context, &caller).await,
-        Command::Prompted { cleared } => prompted(context, &caller, cleared).await,
         Command::TimelineTasks(asked) => record_timeline(context, &caller, asked).await,
         Command::Timeline => {
             let code = caller.code.clone();
@@ -201,10 +153,6 @@ async fn dispatch(context: &Context, request: Request) -> Result<Value> {
                 None => Ok(Value::Null),
             }
         }
-        Command::Asking(_) => Err(Error::new(
-            Code::Invalid,
-            "what is asked is held on a connection of its own",
-        )),
         Command::Delivered { id } => {
             let recipient = caller.id;
             context

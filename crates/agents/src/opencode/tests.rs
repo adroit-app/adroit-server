@@ -345,22 +345,6 @@ async fn the_models_are_those_opencode_lists_as_provider_and_model() {
 }
 
 #[test]
-fn adroit_s_instructions_and_plugin_are_configuration_for_the_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let args = OpenCode.integration_args(Path::new("/opt/adroit"), dir.path());
-    let (_, config) = fragments(args);
-    let plugin = dir.path().join("opencode").join("plugin");
-    assert_eq!(config["plugins"], json!([plugin]));
-    assert_eq!(
-        config["skills"],
-        json!([dir.path().join("opencode").join("skills")])
-    );
-    assert!(plugin.join("index.js").is_file());
-    let path = plugin::instructions(dir.path(), "be brief").unwrap();
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "be brief");
-}
-
-#[test]
 fn images_are_named_by_their_quoted_paths_in_the_first_prompt_and_pasted_after() {
     let images = [
         PathBuf::from("/tmp/my shot.png"),
