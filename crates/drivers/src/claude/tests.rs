@@ -187,3 +187,54 @@ fn a_compaction_and_what_claude_code_newly_says_are_told_as_they_came() {
         );
     }
 }
+
+fn picture() -> adroit_protocol::PromptImage {
+    adroit_protocol::PromptImage {
+        mime: "image/png".into(),
+        data: "iVBORw0K".into(),
+    }
+}
+
+#[test]
+fn a_prompt_s_images_go_to_claude_code_as_image_blocks_and_are_logged_with_it() {
+    let mut claude = Claude::new();
+    let step = claude.request(SessionRequest::Prompt {
+        id: "r1".into(),
+        text: "what is this".into(),
+        delivery: None,
+        images: vec![picture()],
+    });
+    let content = &step.to_agent[0]["message"]["content"];
+    assert_eq!(
+        content[0],
+        json!({ "type": "text", "text": "what is this" })
+    );
+    assert_eq!(
+        content[1],
+        json!({ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0K" } })
+    );
+    assert!(events(&step).contains(&EventKind::MessageDelta {
+        message: "prompt-1".into(),
+        content: Content::Image {
+            media_type: "image/png".into(),
+            data: "iVBORw0K".into()
+        },
+    }));
+}
+
+#[test]
+fn a_queued_prompt_s_images_are_sent_again_to_the_claude_code_resumed_after_an_interrupt() {
+    let mut claude = Claude::new();
+    claude.request(prompt("r1", "first"));
+    claude.request(SessionRequest::Prompt {
+        id: "r2".into(),
+        text: "second".into(),
+        delivery: None,
+        images: vec![picture()],
+    });
+    let again = claude.message(json!({ "adroit": "exited" }));
+    assert_eq!(
+        again.to_agent[0]["message"]["content"][1]["source"]["data"],
+        "iVBORw0K"
+    );
+}

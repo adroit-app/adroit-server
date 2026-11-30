@@ -432,3 +432,57 @@ fn a_session_given_no_instructions_starts_its_thread_without_reading_codex_s_con
             .is_none()
     );
 }
+
+#[test]
+fn a_prompt_s_images_go_to_codex_as_inline_image_input() {
+    let mut codex = started();
+    let sent = codex.request(SessionRequest::Prompt {
+        id: "r1".into(),
+        text: "what is this".into(),
+        delivery: None,
+        images: vec![adroit_protocol::PromptImage {
+            mime: "image/png".into(),
+            data: "iVBORw0K".into(),
+        }],
+    });
+    let input = &sent.to_agent[0]["params"]["input"];
+    assert_eq!(input[0]["text"], "what is this");
+    assert_eq!(
+        input[1],
+        json!({ "type": "image", "url": "data:image/png;base64,iVBORw0K" })
+    );
+}
+
+#[test]
+fn a_follow_up_keeps_its_images_until_its_turn_starts() {
+    let mut codex = started();
+    let first = codex.request(SessionRequest::Prompt {
+        id: "r1".into(),
+        text: "one".into(),
+        delivery: None,
+        images: Vec::new(),
+    });
+    codex.message(json!({ "id": first.to_agent[0]["id"], "result": { "turn": { "id": "t1" } } }));
+    codex.message(json!({ "method": "turn/started", "params": { "turn": { "id": "t1" } } }));
+    codex.request(SessionRequest::Prompt {
+        id: "r2".into(),
+        text: "two".into(),
+        delivery: Some(Delivery::FollowUp),
+        images: vec![adroit_protocol::PromptImage {
+            mime: "image/jpeg".into(),
+            data: "/9j/".into(),
+        }],
+    });
+    let next = codex.message(
+        json!({ "method": "turn/completed", "params": { "turn": { "id": "t1", "status": "completed" } } }),
+    );
+    let start = next
+        .to_agent
+        .iter()
+        .find(|message| message["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(
+        start["params"]["input"][1]["url"],
+        "data:image/jpeg;base64,/9j/"
+    );
+}

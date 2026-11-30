@@ -778,13 +778,6 @@ impl Sessions {
                     };
                     let _ = send(&sender, &reply).await;
                 }
-                SessionRequest::Prompt {
-                    id: request,
-                    images,
-                    ..
-                } if !images.is_empty() => {
-                    let _ = send(&sender, &not_served(request, "images")).await;
-                }
                 SessionRequest::Subscribe { from } => {
                     if let Some(old) = forwarding.take() {
                         old.abort();

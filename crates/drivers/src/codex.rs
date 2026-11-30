@@ -8,8 +8,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use adroit_protocol::{
-    Content, Delivery, EventKind, FileDiff, PlanItem, PlanSource, PlanStatus, Question, Reply,
-    Role, SessionRequest, Usage,
+    Content, Delivery, EventKind, FileDiff, PlanItem, PlanSource, PlanStatus, PromptImage,
+    Question, Reply, Role, SessionRequest, Usage,
 };
 use serde_json::{Value, json};
 
@@ -51,6 +51,8 @@ pub struct Codex {
     /// Prompts asked before the thread started, or as follow-ups to the turn
     /// in flight: sent in order once it can take them.
     waiting: VecDeque<(String, String)>,
+    /// The images of each prompt not yet sent, by its request.
+    images: HashMap<String, Vec<PromptImage>>,
     /// A `turn/start` was sent and its turn has not been told started yet.
     starting: bool,
     /// Why the thread could not start; every prompt fails with it.
@@ -82,6 +84,7 @@ impl Codex {
             asks: HashMap::new(),
             usage: None,
             waiting: VecDeque::new(),
+            images: HashMap::new(),
             starting: false,
             broken: None,
             answers: Answers::default(),
@@ -138,8 +141,12 @@ impl Codex {
         json!({ "id": id, "method": method, "params": params })
     }
 
-    fn input(text: &str) -> Value {
-        json!([{ "type": "text", "text": text, "text_elements": [] }])
+    fn input(text: &str, images: &[PromptImage]) -> Value {
+        let mut input = vec![json!({ "type": "text", "text": text, "text_elements": [] })];
+        input.extend(images.iter().map(|image| {
+            json!({ "type": "image", "url": format!("data:{};base64,{}", image.mime, image.data) })
+        }));
+        Value::Array(input)
     }
 
     fn start_turn(&mut self, step: &mut Step, request: String, text: &str) {
@@ -154,10 +161,11 @@ impl Codex {
             self.waiting.push_back((request, text.into()));
             return;
         };
+        let images = self.images.remove(&request).unwrap_or_default();
         let call = self.call(
             Call::Turn { request },
             "turn/start",
-            json!({ "threadId": thread, "input": Self::input(text) }),
+            json!({ "threadId": thread, "input": Self::input(text, &images) }),
         );
         self.starting = true;
         step.to_agent.push(call);
@@ -194,27 +202,36 @@ impl Codex {
         let in_flight = self.turn.is_some() || self.starting;
         match request {
             SessionRequest::Prompt {
-                id, text, delivery, ..
-            } => match (&self.turn, delivery) {
-                _ if !in_flight => self.start_turn(&mut step, id, &text),
-                (Some(turn), Some(Delivery::Steer)) => {
-                    let (thread, turn) = (self.thread.clone(), turn.clone());
-                    let call = self.call(
+                id,
+                text,
+                delivery,
+                images,
+            } => {
+                if !images.is_empty() {
+                    self.images.insert(id.clone(), images);
+                }
+                match (&self.turn, delivery) {
+                    _ if !in_flight => self.start_turn(&mut step, id, &text),
+                    (Some(turn), Some(Delivery::Steer)) => {
+                        let (thread, turn) = (self.thread.clone(), turn.clone());
+                        let images = self.images.remove(&id).unwrap_or_default();
+                        let call = self.call(
                         Call::Steer { request: id },
                         "turn/steer",
-                        json!({ "threadId": thread, "input": Self::input(&text), "expectedTurnId": turn }),
+                        json!({ "threadId": thread, "input": Self::input(&text, &images), "expectedTurnId": turn }),
                     );
-                    step.to_agent.push(call);
+                        step.to_agent.push(call);
+                    }
+                    _ => {
+                        step.event(EventKind::Queued {
+                            id: id.clone(),
+                            delivery: Delivery::FollowUp,
+                            text: text.clone(),
+                        });
+                        self.waiting.push_back((id, text));
+                    }
                 }
-                _ => {
-                    step.event(EventKind::Queued {
-                        id: id.clone(),
-                        delivery: Delivery::FollowUp,
-                        text: text.clone(),
-                    });
-                    self.waiting.push_back((id, text));
-                }
-            },
+            }
             SessionRequest::Interrupt { id } => match (&self.thread, &self.turn) {
                 (Some(thread), Some(turn)) => {
                     let params = json!({ "threadId": thread, "turnId": turn });

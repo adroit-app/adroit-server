@@ -255,3 +255,24 @@ fn a_session_resuming_an_opencode_session_makes_none_and_tells_it() {
         "/session/ses_old/prompt_async"
     );
 }
+
+#[test]
+fn a_prompt_s_images_go_to_opencode_as_file_parts_even_when_asked_before_its_session() {
+    let (mut opencode, first) = OpenCode::new(None);
+    opencode.request(SessionRequest::Prompt {
+        id: "r1".into(),
+        text: "look".into(),
+        delivery: None,
+        images: vec![adroit_protocol::PromptImage {
+            mime: "image/png".into(),
+            data: "iVBORw0K".into(),
+        }],
+    });
+    let made = opencode.message(response(&first.to_agent[0], 200, json!({ "id": "ses_1" })));
+    let parts = &made.to_agent[0]["http"]["body"]["parts"];
+    assert_eq!(parts[0]["text"], "look");
+    assert_eq!(
+        parts[1],
+        json!({ "type": "file", "mime": "image/png", "url": "data:image/png;base64,iVBORw0K" })
+    );
+}

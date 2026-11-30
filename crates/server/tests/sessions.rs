@@ -753,12 +753,13 @@ fn a_start_runs_its_agent_under_the_profile_and_with_the_permissions_it_names() 
         "[[profiles]]\nid = \"claude\"\nagent = \"claude\"\n\n[[profiles]]\nid = \"careful\"\nagent = \"claude\"\n[profiles.launch.env]\nMARK = \"careful\"\n[profiles.claude]\npermission_mode = \"plan\"\n",
     )
     .unwrap();
-    // A Claude Code that writes down how it was started, then waits.
+    // A Claude Code that writes down how the driver started it, then waits;
+    // the work host asks it other things besides.
     let claude = root.join("claude");
     std::fs::write(
         &claude,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{0}/claude.args.tmp'\nenv > '{0}/claude.env'\nmv '{0}/claude.args.tmp' '{0}/claude.args'\nexec sleep 60\n",
+            "#!/bin/sh\ncase \"$*\" in *--mcp-config*) ;; *) exit 0 ;; esac\nprintf '%s\\n' \"$*\" > '{0}/claude.args.tmp'\nenv > '{0}/claude.env'\nmv '{0}/claude.args.tmp' '{0}/claude.args'\nexec sleep 60\n",
             root.display()
         ),
     )
@@ -856,6 +857,20 @@ fn a_scratch_session_runs_in_a_folder_of_its_own_under_the_scratch_folder_and_is
             .unwrap();
         assert!(started.contains("scratch folder"), "{started}");
         assert!(started.contains(&*dir.to_string_lossy()), "{started}");
+
+        // A prompt's images reach its agent with its text.
+        ask(
+            &session,
+            serde_json::json!({ "op": "prompt", "id": "r2", "text": "what is this",
+                "images": [{ "mime": "image/png", "data": "iVBORw0K" }] }),
+        )
+        .await;
+        let turn = sent(root, "what is this").await;
+        assert!(
+            turn.sent.contains("data:image/png;base64,iVBORw0K"),
+            "{}",
+            turn.sent
+        );
     });
     drop(endpoint);
 }

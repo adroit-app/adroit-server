@@ -7,9 +7,11 @@
 //! interrupt, are messages whose `adroit` field names them, which the
 //! driver's process delivers instead of writing them to Claude Code.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use adroit_protocol::{Content, Delivery, EventKind, Question, Reply, Role, SessionRequest, Usage};
+use adroit_protocol::{
+    Content, Delivery, EventKind, PromptImage, Question, Reply, Role, SessionRequest, Usage,
+};
 use serde_json::{Value, json};
 
 use crate::step::{Answers, Driver, Said, Step};
@@ -27,6 +29,8 @@ pub struct Claude {
     /// Prompts sent while a turn runs, which Claude Code takes in order
     /// after it.
     queued: VecDeque<(String, String)>,
+    /// The images of each prompt queued, by its request.
+    images: HashMap<String, Vec<PromptImage>>,
     message: Option<String>,
     asks: HashSet<String>,
     answers: Answers,
@@ -45,15 +49,21 @@ impl Claude {
         }
     }
 
-    fn user_message(text: &str) -> Value {
+    fn user_message(text: &str, images: &[PromptImage]) -> Value {
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        content.extend(images.iter().map(|image| {
+            json!({ "type": "image", "source": {
+                "type": "base64", "media_type": image.mime, "data": image.data,
+            } })
+        }));
         json!({
             "type": "user",
-            "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+            "message": { "role": "user", "content": content },
             "parent_tool_use_id": null,
         })
     }
 
-    fn begin_turn(&mut self, step: &mut Step, text: &str) {
+    fn begin_turn(&mut self, step: &mut Step, text: &str, images: &[PromptImage]) {
         self.turns += 1;
         let turn = format!("turn-{}", self.turns);
         self.turn = Some(turn.clone());
@@ -67,14 +77,25 @@ impl Claude {
             message: message.clone(),
             content: Content::Text { text: text.into() },
         });
+        for image in images {
+            step.event(EventKind::MessageDelta {
+                message: message.clone(),
+                content: Content::Image {
+                    media_type: image.mime.clone(),
+                    data: image.data.clone(),
+                },
+            });
+        }
         step.event(EventKind::MessageEnded { message });
     }
 
     fn carry_out(&mut self, request: SessionRequest) -> Step {
         let mut step = Step::default();
         match request {
-            SessionRequest::Prompt { id, text, .. } => {
-                step.to_agent.push(Self::user_message(&text));
+            SessionRequest::Prompt {
+                id, text, images, ..
+            } => {
+                step.to_agent.push(Self::user_message(&text, &images));
                 if self.turn.is_some() {
                     step.event(EventKind::Queued {
                         id: id.clone(),
@@ -82,8 +103,9 @@ impl Claude {
                         text: text.clone(),
                     });
                     self.queued.push_back((id.clone(), text));
+                    self.images.insert(id.clone(), images);
                 } else {
-                    self.begin_turn(&mut step, &text);
+                    self.begin_turn(&mut step, &text, &images);
                 }
                 step.out.push(Said::Done { id });
             }
@@ -145,10 +167,12 @@ impl Claude {
         self.message = None;
         let queued: Vec<(String, String)> = self.queued.drain(..).collect();
         for (n, (id, text)) in queued.into_iter().enumerate() {
-            step.to_agent.push(Self::user_message(&text));
+            let images = self.images.get(&id).cloned().unwrap_or_default();
+            step.to_agent.push(Self::user_message(&text, &images));
             if n == 0 {
+                self.images.remove(&id);
                 step.event(EventKind::Dequeued { id });
-                self.begin_turn(step, &text);
+                self.begin_turn(step, &text, &images);
             } else {
                 self.queued.push_back((id, text));
             }
@@ -257,8 +281,9 @@ impl Claude {
                     }
                 });
                 if let Some((id, text)) = self.queued.pop_front() {
+                    let images = self.images.remove(&id).unwrap_or_default();
                     step.event(EventKind::Dequeued { id });
-                    self.begin_turn(step, &text);
+                    self.begin_turn(step, &text, &images);
                 }
             }
             _ if notice(message) => {}

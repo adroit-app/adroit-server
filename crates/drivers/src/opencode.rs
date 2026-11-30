@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use adroit_protocol::{Content, EventKind, Question, Reply, Role, SessionRequest, Usage};
+use adroit_protocol::{
+    Content, EventKind, PromptImage, Question, Reply, Role, SessionRequest, Usage,
+};
 use serde_json::{Value, json};
 
 use crate::step::{Answers, Driver, Said, Step};
@@ -43,6 +45,8 @@ pub struct OpenCode {
     turn: Option<String>,
     /// Prompts asked before the session was made, or while a turn runs.
     waiting: VecDeque<(String, String)>,
+    /// The images of each prompt not yet sent, by its request.
+    images: HashMap<String, Vec<PromptImage>>,
     /// The assistant messages told started, and those told ended.
     messages: HashSet<String>,
     ended: HashSet<String>,
@@ -124,7 +128,21 @@ impl OpenCode {
             content: Content::Text { text: text.into() },
         });
         step.event(EventKind::MessageEnded { message });
-        let mut body = json!({ "parts": [{ "type": "text", "text": text }] });
+        let mut parts = vec![json!({ "type": "text", "text": text })];
+        parts.extend(
+            self.images
+                .remove(&request)
+                .unwrap_or_default()
+                .iter()
+                .map(|image| {
+                    json!({
+                        "type": "file",
+                        "mime": image.mime,
+                        "url": format!("data:{};base64,{}", image.mime, image.data),
+                    })
+                }),
+        );
+        let mut body = json!({ "parts": parts });
         if let Some(model) = &self.model {
             body["model"] = model.clone();
         }
@@ -149,7 +167,12 @@ impl OpenCode {
     fn carry_out(&mut self, request: SessionRequest) -> Step {
         let mut step = Step::default();
         match request {
-            SessionRequest::Prompt { id, text, .. } => {
+            SessionRequest::Prompt {
+                id, text, images, ..
+            } => {
+                if !images.is_empty() {
+                    self.images.insert(id.clone(), images);
+                }
                 if self.turn.is_some() {
                     step.event(EventKind::Queued {
                         id: id.clone(),

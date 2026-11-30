@@ -162,3 +162,28 @@ fn a_notification_from_an_extension_is_shown_as_it_came() {
     );
     assert!(matches!(&events(&told)[0], EventKind::Other { agent, .. } if agent == AGENT));
 }
+
+#[test]
+fn a_prompt_s_images_go_to_pi_with_its_text_however_it_is_delivered() {
+    let (mut pi, _) = Pi::new();
+    let image = adroit_protocol::PromptImage {
+        mime: "image/png".into(),
+        data: "iVBORw0K".into(),
+    };
+    let with = |id: &str, delivery| SessionRequest::Prompt {
+        id: id.into(),
+        text: "look".into(),
+        delivery,
+        images: vec![image.clone()],
+    };
+    let first = pi.request(with("r1", None));
+    let follow = pi.request(with("r2", None));
+    let steer = pi.request(with("r3", Some(Delivery::Steer)));
+    for (sent, kind) in [(first, "prompt"), (follow, "follow_up"), (steer, "steer")] {
+        assert_eq!(sent.to_agent[0]["type"], kind);
+        assert_eq!(
+            sent.to_agent[0]["images"],
+            json!([{ "type": "image", "data": "iVBORw0K", "mimeType": "image/png" }])
+        );
+    }
+}

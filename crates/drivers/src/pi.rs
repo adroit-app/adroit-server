@@ -64,9 +64,12 @@ impl Pi {
         let mut step = Step::default();
         match request {
             SessionRequest::Prompt {
-                id, text, delivery, ..
+                id,
+                text,
+                delivery,
+                images,
             } => {
-                let command = match (self.running, delivery) {
+                let mut command = match (self.running, delivery) {
                     (false, _) => {
                         self.running = true;
                         json!({ "type": "prompt", "message": text })
@@ -74,6 +77,12 @@ impl Pi {
                     (true, Some(Delivery::Steer)) => json!({ "type": "steer", "message": text }),
                     (true, _) => json!({ "type": "follow_up", "message": text }),
                 };
+                if !images.is_empty() {
+                    command["images"] = images
+                        .iter()
+                        .map(|image| json!({ "type": "image", "data": image.data, "mimeType": image.mime }))
+                        .collect();
+                }
                 let command = self.command(id, command);
                 step.to_agent.push(command);
             }
