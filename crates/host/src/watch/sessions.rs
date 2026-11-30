@@ -51,9 +51,6 @@ pub(super) async fn watch(mut watched: Watched) {
                     terminals,
                     silent,
                 } = read;
-                if let Err(error) = crate::outside::follow(&sessions).await {
-                    tracing::warn!(%error, "cannot keep how the sessions stand");
-                }
                 let mut kept = kept_workspaces();
                 let driven = crate::structured::running_dirs(&crate::delegation::app::root());
                 let mut asked: Vec<PathBuf> = kept.iter().chain(&driven).cloned().collect();

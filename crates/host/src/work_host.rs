@@ -395,7 +395,7 @@ async fn asked(socket: &Path, ask: Ask) -> std::result::Result<Answer, Unanswere
     if paired() {
         let waits = match &ask {
             Ask::Run { args, .. } => {
-                crate::terminals::waits_for(args).or_else(|| crate::outside::waits_for(args))
+                crate::terminals::waits_for(args)
             }
             _ => None,
         };

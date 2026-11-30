@@ -37,8 +37,8 @@ the user is looking at you; set `background: true` only for one the user need
 not see open, and it is only listed in the tree. Tell the user
 you opened it and why.
 
-The session works in its own console, which the user can open and type into.
-It answers to the user, not to you, and reports to no one.
+The session is driven as you are, and the user can open it in its agent's own
+TUI. It answers to the user, not to you, and reports to no one.
 
 Without the MCP server, the same start is a command:
 

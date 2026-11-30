@@ -106,9 +106,6 @@ impl Watcher {
                 continue;
             }
             let native = listed.expect("a listed terminal that runs");
-            crate::outside::began(&record, &all, native)
-                .await
-                .map_err(Error::storage)?;
             if record.readiness != Readiness::Ready {
                 let screen = context
                     .daemon

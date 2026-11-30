@@ -165,22 +165,9 @@ async fn answer(watched: &Watched, judged: &watch::Sender<Judged>, ask: Ask) -> 
             watched.relist();
             outcomes.map(|outcomes| Answer::BroughtBack { outcomes })
         }
-        Ask::OutsideKeys => blocking(|| crate::outside::keys::list(&crate::outside::keys::path()))
-            .await
-            .map(|keys| Answer::OutsideKeys { keys }),
-        Ask::IssueOutsideKey { name } => {
-            let path = crate::outside::keys::path();
-            blocking(move || {
-                crate::outside::keys::issue(&path, &name, adroit_model::time::now_ms())
-            })
-            .await
-            .map(|(key, kept)| Answer::OutsideKeyIssued { id: kept.id, key })
-        }
-        Ask::RevokeOutsideKey { id } => {
-            blocking(move || crate::outside::keys::revoke(&crate::outside::keys::path(), id))
-                .await
-                .map(|()| Answer::Done)
-        }
+        Ask::OutsideKeys | Ask::IssueOutsideKey { .. } | Ask::RevokeOutsideKey { .. } => Err(
+            "keys for programs outside Adroit are gone: they steered sessions on a screen, and a session is now driven on its stream".into(),
+        ),
         Ask::LetGo { ids } => {
             let gone = crate::restore::let_go(ids).await;
             watched.relist();
@@ -257,9 +244,9 @@ pub(crate) async fn type_prompt(id: u128, steps: &[adroit_protocol::Typing]) -> 
     daemon.input(id, &input).await.map_err(|e| e.to_string())
 }
 
-/// The command `adroit <args>` run as in `cwd` with `input` on its standard
-/// input: what it wrote, and its exit status.
-async fn run(args: &[String], cwd: &std::path::Path, input: Option<String>) -> Answer {
+/// The command `adroit <args>` run as in `cwd`: what it wrote, and its exit
+/// status. No command it runs reads its standard input.
+async fn run(args: &[String], cwd: &std::path::Path, _input: Option<String>) -> Answer {
     let remote = crate::remote::active();
     let cwd = match remote {
         true => match remote_cwd(args, &crate::paths::home()) {
@@ -277,7 +264,6 @@ async fn run(args: &[String], cwd: &std::path::Path, input: Option<String>) -> A
     };
     let cwd = cwd.as_path();
     let output = match args.split_first() {
-        Some((command, rest)) if command == "session" => crate::start::run(rest, cwd, input).await,
         Some((command, rest)) if command == "terminal" => crate::terminals::run(rest, cwd).await,
         _ => crate::command::Output {
             wrote: Err(format!("the work host runs no command {args:?}")),
@@ -294,7 +280,6 @@ async fn run(args: &[String], cwd: &std::path::Path, input: Option<String>) -> A
 /// another one here.
 fn remote_cwd(args: &[String], home: &std::path::Path) -> Result<PathBuf, String> {
     let named = match args.split_first() {
-        Some((command, rest)) if command == "session" => crate::start::paths(rest),
         Some((command, rest)) if command == "terminal" => crate::terminals::paths(rest),
         _ => Vec::new(),
     };
@@ -613,10 +598,7 @@ mod tests {
             );
         }
         for relative in [
-            &["session", "list", "--dir", "src"][..],
-            &["session", "start", "--dir", "src"],
-            &["session", "start", "--permissions-file", "p.json"],
-            &["terminal", "start", "--program", "shell", "--dir", "src"],
+            &["terminal", "start", "--program", "shell", "--dir", "src"][..],
         ] {
             let refused = remote_cwd(&args(relative), home).unwrap_err();
             assert!(refused.contains("whole"), "{relative:?}: {refused}");
