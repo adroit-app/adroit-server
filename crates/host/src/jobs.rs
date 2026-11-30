@@ -4,15 +4,17 @@
 //! carried out on its own, and the window that asked is told how it went.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
-use adroit_model::{Agent, Process, Scratch, Session, Worktree};
-use adroit_protocol::{Answer, Event, Request, Told, Typing};
+use adroit_model::{Scratch, Worktree};
+use adroit_protocol::{Answer, Event, Request, Told};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::sessions::{self, id_of};
 use crate::watch::Watched;
 use crate::work::WindowId;
+
+/// What a window is told that asks of an agent in a terminal.
+const DRIVEN: &str =
+    "agents run as driven sessions: ask it of the session on its stream, session/<id>";
 
 /// Carry out each request `jobs` brings, for as long as the host lives.
 pub(crate) async fn run(watched: Watched, mut jobs: UnboundedReceiver<(WindowId, Request)>) {
@@ -28,25 +30,15 @@ pub(crate) async fn apply(watched: &Watched, window: WindowId, mut job: Request)
     if let Err(text) = authorize(&mut job).await {
         return Answer::Failed { text };
     }
-    let uncertain_error = crate::remote::active()
-        && matches!(
-            &job,
-            Request::Stop { .. } | Request::Rename { .. } | Request::EndTerminal { .. }
-        );
+    let uncertain_error = crate::remote::active() && matches!(&job, Request::EndTerminal { .. });
     let result = match job {
-        Request::Stop { session } => stop(watched, window, *session).await,
-        Request::Kill { session, process } => kill(watched, window, *session, process).await,
-        Request::Rename {
-            id,
-            name,
-            was,
-            agent,
-        } => rename(watched, window, id, name, was, agent).await,
-        Request::HandBackName { id } => hand_back_name(id).await,
-        Request::TakeRequests { id, from, taken_up } => {
-            take_requests(watched, id, from, taken_up).await
-        }
-        Request::Typed { entered, .. } => wrote(entered).await,
+        // What a session in a terminal took, which agents no longer run in.
+        Request::Stop { .. }
+        | Request::Kill { .. }
+        | Request::Rename { .. }
+        | Request::HandBackName { .. }
+        | Request::TakeRequests { .. }
+        | Request::Typed { .. } => Err(DRIVEN.into()),
         Request::ApproveRelay { id, to } => approve_relay(watched, window, id, to).await,
         Request::DeclineRelay { id } => decline_relay(watched, window, id).await,
         Request::Release { id } => {
@@ -67,12 +59,6 @@ pub(crate) async fn apply(watched: &Watched, window: WindowId, mut job: Request)
 
 async fn authorize(job: &mut Request) -> Result<(), String> {
     let id = match job {
-        Request::Stop { session } | Request::Kill { session, .. } => {
-            id_of(&session.id).ok_or("invalid session ID")?
-        }
-        Request::Rename { id, .. }
-        | Request::HandBackName { id }
-        | Request::TakeRequests { id, .. } => id_of(id).ok_or("invalid session ID")?,
         Request::Release { id } | Request::EndTerminal { id } => *id,
         _ => return Ok(()),
     };
@@ -81,20 +67,10 @@ async fn authorize(job: &mut Request) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let Some(actual) = listed.iter().find(|session| session.id == id) else {
-        return if matches!(job, Request::Release { .. } | Request::EndTerminal { .. }) {
-            Ok(())
-        } else {
-            Err("the session no longer exists".into())
-        };
+        return Ok(());
     };
     if !crate::environment::owns(&actual.tags) {
         return Err("the session belongs to another working environment".into());
-    }
-    if let Request::Stop { session } | Request::Kill { session, .. } = job {
-        let Some(sessions::Kept::Agent(actual)) = sessions::read(actual) else {
-            return Err("the target is not an agent session".into());
-        };
-        **session = actual;
     }
     Ok(())
 }
@@ -109,37 +85,6 @@ pub(crate) async fn quit(mut quits: UnboundedReceiver<u128>) {
             let _ = crate::terminals::quit_neovim(&crate::daemon::daemon(), id).await;
         });
     }
-}
-
-/// End `asked`; its agent keeps its conversation.
-async fn stop(watched: &Watched, window: WindowId, asked: Session) -> Result<(), String> {
-    let Some(id) = id_of(&asked.id) else {
-        return Err("invalid session ID".into());
-    };
-    let result = match crate::daemon::daemon().end(id).await {
-        Ok(()) => {
-            watched.tell(window, notice(format!("ended {}", asked.name)));
-            if let Some(record) = asked.delegation {
-                let root = crate::delegation::app::root();
-                if let Err(error) = crate::delegation::app::ended(&root, record).await {
-                    watched.tell(
-                        window,
-                        failure(format!(
-                            "ended {}, but cannot record its exit: {error}",
-                            asked.name
-                        )),
-                    );
-                }
-            }
-            Ok(())
-        }
-        Err(e) => {
-            watched.tell(window, failure(format!("cannot end {}: {e}", asked.name)));
-            Err(e.to_string())
-        }
-    };
-    watched.relist();
-    result
 }
 
 /// End the terminal `id`, and list it no more.
@@ -221,119 +166,6 @@ async fn drop_workspace(watched: &Watched, window: WindowId, root: PathBuf) -> R
     result.map(|_| ())
 }
 
-/// Kill `process`, which runs in `session`.
-async fn kill(
-    watched: &Watched,
-    window: WindowId,
-    session: Session,
-    process: Process,
-) -> Result<(), String> {
-    let pid = process.pid;
-    let killed =
-        crate::environment::spawn_blocking(move || crate::processes::kill(&session, &process))
-            .await;
-    let result = killed.map_err(|e| e.to_string()).and_then(|result| result);
-    watched.tell(
-        window,
-        notice(match &result {
-            Ok(()) => format!("Killed process {pid}"),
-            Err(e) => e.clone(),
-        }),
-    );
-    watched.read_again();
-    result
-}
-
-/// Name the session `id` anew: in its tags, which the tree shows, and to
-/// its agent with its own command, so its interface says the same.
-async fn rename(
-    watched: &Watched,
-    window: WindowId,
-    id: String,
-    name: String,
-    was: String,
-    agent: Agent,
-) -> Result<(), String> {
-    let Some(terminal) = id_of(&id) else {
-        return Err("invalid session ID".into());
-    };
-    let daemon = crate::daemon::daemon();
-    let held = daemon
-        .sessions()
-        .await
-        .ok()
-        .and_then(|all| all.into_iter().find(|s| s.id == terminal))
-        .map(|s| adroit_term::tags::holding(&s.tags, sessions::NAME))
-        .unwrap_or_default();
-    let named = adroit_term::tags::tagged(sessions::NAME, &name);
-    if let Err(e) = daemon.tag(terminal, named, held).await {
-        watched.tell(window, failure(format!("cannot rename {was}: {e}")));
-        return Err(e.to_string());
-    }
-    let given = name.clone();
-    let kept = crate::delegation::app::with_store(&crate::delegation::app::root(), move |store| {
-        store.rename_terminal(terminal, &given, true)
-    })
-    .await;
-    if let Err(e) = kept {
-        tracing::warn!(%name, %was, error = %e, "cannot keep a terminal's name");
-    }
-    watched.relist();
-    if let Some(command) = adroit_agents::adapter(agent).rename_command(&name) {
-        if crate::remote::active() {
-            return crate::asks::type_prompt(terminal, &typing_of(command)).await;
-        }
-        watched.tell(
-            window,
-            Event::Type {
-                session: id,
-                typing: typing_of(command),
-            },
-        );
-    }
-    Ok(())
-}
-
-/// Let the agent of the session `id` name it again. Its name stays as it is
-/// until the agent gives another, so the tree has nothing new to show.
-async fn hand_back_name(id: String) -> Result<(), String> {
-    let terminal = id_of(&id).ok_or("invalid session ID")?;
-    crate::delegation::app::with_store(&crate::delegation::app::root(), move |store| {
-        store.hand_back_name_of_terminal(terminal)
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-async fn take_requests(
-    watched: &Watched,
-    id: String,
-    from: adroit_model::SessionCode,
-    taken_up: bool,
-) -> Result<(), String> {
-    let terminal = id_of(&id).ok_or("invalid session ID")?;
-    crate::delegation::app::with_store(&crate::delegation::app::root(), move |store| {
-        store.let_ask_terminal(&from, terminal, taken_up)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    watched.host().ask_again();
-    Ok(())
-}
-
-/// Keep when, by this host's clock, the user sent what they wrote to the
-/// sessions running in these terminals, each so many milliseconds ago.
-pub(crate) async fn wrote(entered: std::collections::BTreeMap<u128, u64>) -> Result<(), String> {
-    let now = adroit_model::time::now_ms();
-    crate::delegation::app::with_store(&crate::delegation::app::root(), move |store| {
-        entered
-            .into_iter()
-            .try_for_each(|(terminal, ago)| store.wrote(terminal, now.saturating_sub(ago)))
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
 /// Pass the words proposed as `id` on to the sessions `to`, as the user
 /// approved, telling the window which of them were not reached.
 async fn approve_relay(
@@ -381,22 +213,6 @@ async fn decline_relay(
     declined
 }
 
-/// How long a program is left after the command before Enter.
-const SETTLE: Duration = Duration::from_millis(40);
-
-/// The steps that run `command` in a session's input.
-fn typing_of(command: String) -> Vec<Typing> {
-    vec![
-        Typing::Paste { text: command },
-        Typing::Pause {
-            ms: SETTLE.as_millis() as u64,
-        },
-        Typing::Key {
-            name: "Enter".into(),
-        },
-    ]
-}
-
 fn notice(text: String) -> Event {
     Event::Told(Told::Notice { text })
 }
@@ -424,21 +240,5 @@ mod tests {
         assert_eq!(root("/tmp/felis/src", Some(clone)), Ok("/tmp/felis".into()));
         assert_eq!(root("/notes", None), Ok("/notes".into()));
         assert_eq!(root("/data/scratch/x", None), Ok("/data/scratch".into()));
-    }
-
-    #[test]
-    fn a_command_is_pasted_and_entered_after_a_moment() {
-        assert_eq!(
-            typing_of("/rename fixer".into()),
-            [
-                Typing::Paste {
-                    text: "/rename fixer".into()
-                },
-                Typing::Pause { ms: 40 },
-                Typing::Key {
-                    name: "Enter".into()
-                },
-            ]
-        );
     }
 }

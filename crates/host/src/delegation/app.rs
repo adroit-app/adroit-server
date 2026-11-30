@@ -2,14 +2,10 @@
 //! sessions the user starts, which the work host then serves like any other.
 use std::path::{Path, PathBuf};
 
-use adroit_model::{Agent, RequestOutcome, Requester, SessionId};
+use adroit_model::{RequestOutcome, Requester, SessionId};
 
-use super::{
-    Kind, Message, Result, Sender,
-    launch::Delegation,
-    store::{NewSession, Store},
-};
-use crate::{execution::StartRequest, settings::Settings};
+use super::{Kind, Message, Result, Sender, store::Store};
+use crate::settings::Settings;
 
 /// Where the work host keeps delegation state and listens for sessions.
 pub fn root() -> PathBuf {
@@ -30,87 +26,6 @@ pub(crate) async fn with_store<T: Send + 'static>(
     })
     .await
     .map_err(super::Error::storage)?
-}
-
-/// A session recorded before its program starts, to be told of its terminal.
-#[derive(Debug, Clone)]
-pub struct Recorded {
-    root: PathBuf,
-    pub id: SessionId,
-    pub code: adroit_model::SessionCode,
-}
-
-impl Recorded {
-    pub async fn attach(&self, terminal: u128) -> adroit_term::Result<()> {
-        let id = self.id;
-        let generation = crate::daemon::daemon().generation();
-        with_store(&self.root, move |store| {
-            store.attach(id, terminal, generation)
-        })
-        .await
-        .map_err(|error| adroit_term::Error::Protocol(error.to_string()))
-    }
-
-    /// Records that the program never started, so the session is not served.
-    pub async fn failed(&self) {
-        let id = self.id;
-        let _ = with_store(&self.root, move |store| store.end(id)).await;
-    }
-}
-
-/// Records the session `request` starts, started by `parent` or by the user,
-/// and gives the request what it needs to reach other sessions.
-async fn record(
-    root: &Path,
-    settings: &Settings,
-    request: &mut StartRequest,
-    parent: Option<SessionId>,
-) -> std::result::Result<Recorded, String> {
-    let context =
-        crate::programs::starting(settings, Some(request.agent), request.profile.as_ref())?;
-    request.profile = Some(context.profile.clone());
-    if request.agent == Agent::Codex {
-        request.developer_instructions = adroit_agents::adapter(request.agent)
-            .developer_instructions(context.clone(), request.cwd.clone())
-            .await?;
-    }
-    let new = NewSession {
-        parent,
-        agent: request.agent,
-        profile: context.profile,
-        home: context.home,
-        name: request.name.clone(),
-        cwd: request.cwd.clone(),
-        launch: settings.clone(),
-        model: request.model.clone(),
-        permissions: request.permissions.clone(),
-        started_ms: request.started_ms,
-        name_given: request.name_given,
-        code: request.code.clone(),
-    };
-    let resumes = request.resume.clone();
-    let (id, token, code) = with_store(root, move |store| {
-        let new = match (&new.code, &resumes) {
-            (None, Some(conversation)) => NewSession {
-                code: store.code_of_conversation(conversation)?,
-                ..new
-            },
-            _ => new,
-        };
-        let (id, token) = store.register(new)?;
-        Ok((id, token, store.known(id)?.code))
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    let mut delegation = Delegation::new(id, parent, root.to_path_buf(), token);
-    delegation.show = request.show;
-    delegation.code = Some(code.clone());
-    request.delegation = Some(delegation);
-    Ok(Recorded {
-        root: root.to_path_buf(),
-        id,
-        code,
-    })
 }
 
 /// Records that the user ended `id`.
@@ -135,53 +50,6 @@ pub async fn home_of(root: &Path, id: SessionId) -> Result<Option<Option<PathBuf
 /// Every session Adroit keeps a record of, ended ones included.
 pub async fn sessions(root: &Path) -> Result<Vec<super::Session>> {
     with_store(root, |store| store.sessions()).await
-}
-
-/// Records the session `request` starts and resolves how to launch it.
-pub async fn prepare(
-    root: &Path,
-    settings: &Settings,
-    mut request: StartRequest,
-    parent: Option<SessionId>,
-    program: &Path,
-) -> std::result::Result<(crate::execution::ResolvedLaunch, Recorded), String> {
-    // Refused before anything is recorded or asked of the agent, so a start
-    // that cannot run leaves nothing behind.
-    crate::execution::resolve(settings, request.clone(), program)?;
-    let context =
-        crate::programs::starting(settings, Some(request.agent), request.profile.as_ref())?;
-    crate::programs::ready(&context, &request.cwd, &request.env)?;
-    let asked = adroit_agents::AgentContext {
-        adroit: program.to_path_buf(),
-        ..context
-    };
-    if let Some(refused) = adroit_agents::adapter(request.agent)
-        .refusal(asked, request.cwd.clone())
-        .await
-    {
-        return Err(refused);
-    }
-    let recorded = record(root, settings, &mut request, parent).await?;
-    match crate::execution::resolve(settings, request, program) {
-        Ok(resolved) => {
-            // Known from the start for an agent whose conversation Adroit
-            // names, so a session the terminal host takes at once can still
-            // be brought back.
-            if !resolved.conversation.is_empty() {
-                let (id, conversation) = (recorded.id, resolved.conversation.clone());
-                with_store(root, move |store| {
-                    store.learn_conversation(id, &conversation)
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            }
-            Ok((resolved, recorded))
-        }
-        Err(error) => {
-            recorded.failed().await;
-            Err(error)
-        }
-    }
 }
 
 /// The sessions `record` messaged or heard from, the most recent first, by
@@ -420,63 +288,5 @@ mod tests {
             (false, "Famulen (outside Adroit)")
         );
         assert!(peers(shown.id, &all, &[request]).is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_session_is_recorded_with_the_profile_it_starts_from_and_that_profile_s_login() {
-        let root = tempfile::tempdir().unwrap();
-        let settings =
-            Settings::parse("[[profiles]]\nid = \"mine\"\nagent = \"claude\"\n").unwrap();
-        let mut request = crate::execution::StartRequest {
-            agent: Agent::Claude,
-            name: "fix".into(),
-            cwd: "/repo".into(),
-            ..Default::default()
-        };
-
-        record(root.path(), &settings, &mut request, None)
-            .await
-            .unwrap();
-
-        let kept = sessions(root.path()).await.unwrap();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(
-            (kept[0].profile.as_str(), kept[0].home.as_deref()),
-            ("mine", None)
-        );
-    }
-    #[tokio::test]
-    #[cfg_attr(windows, ignore = "fakes the agent with a shell script")]
-    async fn a_start_that_is_refused_records_nothing_and_runs_no_agent() {
-        let root = tempfile::tempdir().unwrap();
-        let ran = root.path().join("ran");
-        let script = root.path().join("codex.sh");
-        std::fs::write(&script, format!("touch '{}'\n", ran.display())).unwrap();
-        let settings = Settings::parse(&format!(
-            "[[profiles]]\nid = \"codex\"\nagent = \"codex\"\n[profiles.launch]\ncommand = [\"/bin/sh\", \"{}\"]\n\n[[profiles]]\nid = \"old\"\nagent = \"codex\"\narchived = true\n",
-            script.display()
-        ))
-        .unwrap();
-        for (profile, model, why) in [
-            ("gone", None, "profile `gone` is not defined"),
-            ("claude", None, "starts Claude Code, not Codex"),
-            ("old", None, "profile `old` is not defined"),
-            ("codex", Some(" "), "the model is empty"),
-        ] {
-            let request = crate::execution::StartRequest {
-                agent: Agent::Codex,
-                profile: Some(profile.parse().unwrap()),
-                model: model.map(String::from),
-                name: "fix".into(),
-                cwd: root.path().into(),
-                ..Default::default()
-            };
-            let error = prepare(root.path(), &settings, request, None, Path::new("/adroit"))
-                .await
-                .unwrap_err();
-            assert!(error.contains(why), "{error}");
-        }
-        assert!(sessions(root.path()).await.unwrap().is_empty());
-        assert!(!ran.exists(), "Codex was asked for its instructions");
     }
 }

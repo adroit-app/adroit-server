@@ -2,16 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use adroit_model::profile::ProfileId;
 use adroit_model::{
     Agent, AgentPermissions, CustomPermissions, TerminalProgram, TerminalResourceId,
     TerminalSession,
 };
 use adroit_term::{Daemon, Palette, Pane, Size, Spawn};
 
-use adroit_agents as agents;
-
-use crate::{delegation::launch::Delegation, sessions, settings::Settings};
+use crate::{sessions, settings::Settings};
 
 /// The size a program starts at, until a window shows it at its own.
 pub(crate) const COLS: u16 = 120;
@@ -35,54 +32,6 @@ pub(crate) fn spawn_failure(error: &adroit_term::Error) -> String {
     } else {
         error.to_string()
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct StartRequest {
-    pub agent: Agent,
-    /// The profile it starts from, which has to start `agent`; `agent`'s
-    /// default profile when none is named.
-    pub profile: Option<ProfileId>,
-    pub model: Option<String>,
-    pub name: String,
-    /// Whether a person gave the name, which the agent then never changes.
-    pub name_given: bool,
-    pub cwd: PathBuf,
-    pub prompt: String,
-    pub images: Vec<PathBuf>,
-    pub permissions: AgentPermissions,
-    /// How the session reaches other sessions; none for a launch Adroit
-    /// keeps no record of.
-    pub delegation: Option<Delegation>,
-    /// Codex's own developer instructions, which Adroit's are added to.
-    pub developer_instructions: Option<String>,
-    pub env: Vec<(String, String)>,
-    pub started_ms: u64,
-    /// The conversation the session continues, by its id; a new one when
-    /// none is given.
-    pub resume: Option<String>,
-    /// The folder of a profile's own that keeps the conversation it
-    /// continues, which it has to run in; none for its agent's own
-    /// environment.
-    pub home: Option<PathBuf>,
-    /// Whether the session that opens it asks that it be shown to the user.
-    pub show: bool,
-    /// The code it had before, when it is brought back; one is found for a
-    /// conversation it resumes, and drawn anew otherwise.
-    pub code: Option<adroit_model::SessionCode>,
-}
-
-pub use adroit_model::ModelSource;
-
-#[derive(Debug)]
-pub struct ResolvedLaunch {
-    pub agent: Agent,
-    pub requested_model: Option<String>,
-    /// The launch selection, not an observation of the provider's actual model.
-    pub model: Option<String>,
-    pub model_source: ModelSource,
-    pub conversation: String,
-    pub spawn: Spawn,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -219,157 +168,6 @@ where
     Ok(id)
 }
 
-pub fn resolve(
-    settings: &Settings,
-    request: StartRequest,
-    adroit_program: &Path,
-) -> Result<ResolvedLaunch, String> {
-    let (mut context, target) = configured(settings, &request)?;
-    context.adroit = adroit_program.to_path_buf();
-    if request.delegation.is_some()
-        && let Some(options) = context.pi_mut()
-        && options.tools.iter().any(|tool| !tool.trim().is_empty())
-    {
-        // Pi leaves an MCP tool its list does not name inactive, so a session
-        // given its tools would lose those it reaches other sessions with.
-        options.tools.push(crate::delegation::launch::TOOLS.into());
-    }
-    if let Some(id) = &request.resume
-        && request.home != context.home
-    {
-        // Another login's program does not know the conversation, and would
-        // run it under another login if it did.
-        return Err(format!(
-            "conversation {id} is kept in {}, which profile `{}` does not run in",
-            request.home.as_ref().map_or_else(
-                || "its agent's own environment".to_string(),
-                |home| home.display().to_string()
-            ),
-            context.profile
-        ));
-    }
-    let adapter = agents::adapter(request.agent);
-    let conversation = request
-        .resume
-        .clone()
-        .unwrap_or_else(|| adapter.conversation());
-    let mut args = adapter.integration_args(adroit_program, &crate::paths::instance_state());
-    if let Some(delegation) = &request.delegation {
-        args.extend(delegation.args(request.agent, adroit_program));
-        let scratch = crate::scratch::holds(
-            &crate::settings::scratch_folder(settings, &crate::paths::home()),
-            &request.cwd,
-        );
-        let mut told = crate::delegation::launch::instructions(adroit_program, scratch);
-        if settings.rename_sessions && !request.name_given {
-            told = format!(
-                "{told}\n\n{}",
-                crate::delegation::launch::naming(&request.name)
-            );
-        }
-        let instructions = match (&request.developer_instructions, request.agent) {
-            (Some(base), Agent::Codex) => format!("{base}\n\n{told}"),
-            _ => told,
-        };
-        args.extend(adapter.instruction_args(&instructions));
-    }
-    match &request.resume {
-        Some(id) => args.extend(
-            adapter
-                .resume_args(&context, id)
-                .ok_or_else(|| format!("{} cannot resume a conversation", request.agent.label()))?,
-        ),
-        None => {
-            args.extend(adapter.image_args(&request.images));
-            args.extend(adapter.start_args(
-                &context,
-                &request.name,
-                &conversation,
-                &adapter.image_prompt(&request.prompt, &request.images),
-            ));
-        }
-    }
-    let (program, args, mut env) = agents::launch_in(&context, args, request.env);
-    if let Some(delegation) = &request.delegation {
-        env.retain(|(name, _)| !crate::env::reserved_delegation(name));
-        env.extend(delegation.environment());
-    }
-    env.retain(|(name, _)| name != crate::environment::ENV);
-    if let Some(context) = crate::environment::current() {
-        env.push((crate::environment::ENV.into(), context.id.clone()));
-    }
-    let started_ms = if request.started_ms == 0 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|error| format!("cannot determine the session start time: {error}"))?
-            .as_millis() as u64
-    } else {
-        request.started_ms
-    };
-    let mut tags = sessions::agent_tags(
-        request.agent,
-        &request.name,
-        &request.cwd,
-        &conversation,
-        &request.permissions,
-        started_ms,
-    );
-    tags.extend(sessions::profile_tags(
-        &context.profile,
-        context.home.as_deref(),
-    ));
-    tags.extend(sessions::editor_tags(&env));
-    tags.extend(crate::environment::tags());
-    if let Some(delegation) = &request.delegation {
-        tags.extend(delegation.tags());
-    }
-    Ok(ResolvedLaunch {
-        agent: request.agent,
-        requested_model: request.model,
-        model: target.model,
-        model_source: target.model_source,
-        conversation,
-        spawn: Spawn {
-            program,
-            args,
-            env,
-            cwd: request.cwd,
-            tags,
-            ..Spawn::default()
-        },
-    })
-}
-
-fn configured(
-    settings: &Settings,
-    request: &StartRequest,
-) -> Result<(adroit_agents::AgentContext, adroit_model::TargetSelection), String> {
-    let mut context =
-        crate::programs::starting(settings, Some(request.agent), request.profile.as_ref())?;
-    permit(&mut context, &request.permissions, &request.cwd)?;
-    let model = context.options.model_mut();
-    let source = match &request.model {
-        Some(given) => {
-            if given.trim().is_empty() {
-                return Err("the model is empty".into());
-            }
-            *model = given.trim().to_string();
-            ModelSource::Explicit
-        }
-        None if model.trim().is_empty() => ModelSource::AgentDefault,
-        None => ModelSource::Settings,
-    };
-    let model = (!model.trim().is_empty()).then(|| model.trim().to_string());
-    let target = adroit_model::TargetSelection {
-        agent: request.agent,
-        requested_model: request.model.clone(),
-        model,
-        model_source: source,
-        permissions: request.permissions.clone(),
-    };
-    Ok((context, target))
-}
-
 /// `context`'s options made as `permissions` say for a session in `cwd`;
 /// the default ones leave the profile's as they are.
 pub(crate) fn permit(
@@ -452,36 +250,6 @@ pub(crate) fn permit(
         },
     }
     Ok(())
-}
-
-pub fn select_target(
-    settings: &Settings,
-    agent: Agent,
-    model: Option<String>,
-    permissions: AgentPermissions,
-) -> Result<adroit_model::TargetSelection, String> {
-    configured(
-        settings,
-        &StartRequest {
-            agent,
-            model,
-            permissions,
-            ..Default::default()
-        },
-    )
-    .map(|(_, target)| target)
-}
-
-pub use adroit_agents::{DeliveryFailure, DeliveryFuture};
-
-/// Submit to a native queue without touching the TUI's input buffer.
-pub fn deliver(
-    context: adroit_agents::AgentContext,
-    cwd: PathBuf,
-    conversation: String,
-    envelope: String,
-) -> DeliveryFuture {
-    agents::adapter(context.agent()).deliver(context, cwd, conversation, envelope)
 }
 
 #[cfg(test)]

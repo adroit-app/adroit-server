@@ -1413,7 +1413,13 @@ mod tests {
         for log in [&working, &idle, &ended] {
             log.push(event(1, EventKind::TurnStarted { turn: "t".into() }));
         }
-        idle.push(event(2, EventKind::TurnEnded { turn: "t".into(), usage: None }));
+        idle.push(event(
+            2,
+            EventKind::TurnEnded {
+                turn: "t".into(),
+                usage: None,
+            },
+        ));
         working.set_running(true);
         idle.set_running(true);
         assert_eq!(sessions.at_work(), 1);

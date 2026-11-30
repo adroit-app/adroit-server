@@ -671,4 +671,3 @@ mod tests {
         assert_eq!(TAKEN.load(Ordering::SeqCst), 2);
     }
 }
-

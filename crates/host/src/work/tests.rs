@@ -142,54 +142,6 @@ fn the_sessions_listed_and_the_terminals_opened_reach_every_window() {
 }
 
 #[test]
-fn what_was_composed_or_read_for_one_window_reaches_it_alone() {
-    let mut host = two_windows("a", "a");
-    let sent = host.handle(
-        A,
-        Request::Compose {
-            asked: 1,
-            agent: Agent::Claude,
-            text: "fix".into(),
-            images: Vec::new(),
-        },
-    );
-    assert_eq!(to(A, sent.clone()).len(), 1);
-    assert!(to(B, sent).is_empty());
-    let dialog = adroit_protocol::ConsoleChange::Dialog {
-        dialog: adroit_protocol::Dialog {
-            session: "a".into(),
-            open: true,
-        },
-    };
-    let sent = host.record_for(B, [dialog]);
-    assert_eq!(sent.map(|(to, _)| to), Some(B));
-    assert!(host.record_for(WindowId(9), [links("a")]).is_none(), "gone");
-}
-
-#[test]
-fn what_a_window_asks_carried_out_or_read_is_known_by_the_window_that_asked() {
-    let mut host = two_windows("a", "b");
-    let mut jobs = host.take_jobs().expect("taken once");
-    let mut redraws = host.take_redraws().expect("taken once");
-    let rename = Request::Rename {
-        id: "b".into(),
-        name: "fixer".into(),
-        was: "fix".into(),
-        agent: Agent::Claude,
-    };
-    host.handle(B, rename.clone());
-    assert_eq!(jobs.try_recv().ok(), Some((B, rename)));
-    host.handle(
-        A,
-        Request::Redrawn {
-            session: "a".into(),
-            agent: Agent::Claude,
-        },
-    );
-    assert_eq!(redraws.try_recv().ok().map(|r| r.window), Some(A));
-}
-
-#[test]
 fn a_neovim_on_a_file_no_window_shows_any_longer_is_asked_to_quit_and_nothing_else() {
     let mut host = two_windows("a", "b");
     let mut quits = host.take_quits().expect("taken once");
@@ -224,29 +176,6 @@ fn a_neovim_on_a_file_no_window_shows_any_longer_is_asked_to_quit_and_nothing_el
         quits.try_recv().is_err(),
         "a window gone shows nothing it hid"
     );
-}
-
-#[test]
-fn the_lister_counts_the_latest_typing_any_window_saw_and_forgets_a_window_gone() {
-    let mut host = two_windows("a", "b");
-    let inputs = host.inputs();
-    host.handle(
-        A,
-        Request::Typed {
-            inputs: BTreeMap::from([(7, 1_000), (8, 5_000)]),
-            entered: BTreeMap::new(),
-        },
-    );
-    host.handle(
-        B,
-        Request::Typed {
-            inputs: BTreeMap::from([(7, 3_000)]),
-            entered: BTreeMap::new(),
-        },
-    );
-    assert_eq!(*inputs.borrow(), BTreeMap::from([(7, 3_000), (8, 5_000)]));
-    host.leave(B);
-    assert_eq!(*inputs.borrow(), BTreeMap::from([(7, 1_000), (8, 5_000)]));
 }
 
 #[test]
@@ -768,25 +697,6 @@ fn a_terminal_the_window_opens_or_closes_is_placed_at_once() {
 }
 
 #[test]
-fn the_lister_is_told_when_to_list_again_and_what_was_typed() {
-    let mut host = Host::default();
-    let relist = host.relist();
-    let inputs = host.inputs();
-    assert!(host.on(Request::Relist).is_empty());
-    assert!(relist.has_changed().unwrap());
-    let typed = BTreeMap::from([(7, 1_000)]);
-    assert!(
-        host.on(Request::Typed {
-            inputs: typed.clone(),
-            entered: BTreeMap::new(),
-        })
-        .is_empty()
-    );
-    assert!(inputs.has_changed().unwrap());
-    assert_eq!(*inputs.borrow(), typed);
-}
-
-#[test]
 fn the_watchers_read_the_session_shown_as_the_host_lists_it() {
     let mut host = Host::default();
     let seen = host.seen();
@@ -987,4 +897,44 @@ fn the_configuration_read_reaches_every_window_once_whatever_it_shows() {
         patched(host.read([read("zoom = 1.5\n")])),
         vec![Change::Config(read("zoom = 1.5\n"))]
     );
+}
+
+#[test]
+fn what_a_window_asks_carried_out_is_known_by_the_window_that_asked() {
+    let mut host = two_windows("a", "b");
+    let mut jobs = host.take_jobs().expect("taken once");
+    let release = Request::Release { id: 7 };
+    host.handle(B, release.clone());
+    assert_eq!(jobs.try_recv().ok(), Some((B, release)));
+}
+
+#[test]
+fn the_lister_is_told_when_to_list_again() {
+    let mut host = Host::default();
+    let relist = host.relist();
+    assert!(host.on(Request::Relist).is_empty());
+    assert!(relist.has_changed().unwrap());
+}
+
+#[test]
+fn what_a_window_says_of_an_agent_s_screen_or_its_typing_is_taken_for_nothing() {
+    let mut host = two_windows("a", "b");
+    for asked in [
+        Request::Redrawn {
+            session: "a".into(),
+            agent: Agent::Claude,
+        },
+        Request::Compose {
+            asked: 1,
+            agent: Agent::Claude,
+            text: "fix".into(),
+            images: Vec::new(),
+        },
+        Request::Typed {
+            inputs: BTreeMap::from([(7, 1_000)]),
+            entered: BTreeMap::from([(7, 1_000)]),
+        },
+    ] {
+        assert!(host.handle(A, asked).is_empty());
+    }
 }

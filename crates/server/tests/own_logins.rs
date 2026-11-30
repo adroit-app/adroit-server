@@ -1,10 +1,9 @@
-//! Profiles started in logins of their own, through programs standing
+//! Profiles started in logins of their own, as their drivers start them,
 //! in for the agents' that tell what they were started with.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use adroit_host::execution::{StartRequest, resolve};
 use adroit_host::settings::Settings;
 use adroit_model::Agent;
 
@@ -81,23 +80,21 @@ fn settings(agent: Agent, program: &Path, home: &Path, shell: Option<&Path>) -> 
 /// as it found them, then its arguments, with the variables a login of its own
 /// removes inherited from where adroit runs.
 fn started(settings: &Settings, agent: Agent, profile: &str, out: &Path) -> Vec<String> {
-    let launch = resolve(
-        settings,
-        StartRequest {
-            agent,
-            profile: Some(profile.parse().unwrap()),
-            name: "fix".into(),
-            cwd: "/".into(),
-            prompt: "go".into(),
-            env: vec![("ADROIT_TEST_OUT".into(), out.display().to_string())],
-            ..Default::default()
-        },
-        Path::new(ADROIT),
-    )
-    .unwrap();
-    let status = std::process::Command::new(&launch.spawn.program)
-        .args(&launch.spawn.args)
-        .envs(launch.spawn.env.iter().cloned())
+    let context =
+        adroit_host::programs::starting(settings, Some(agent), Some(&profile.parse().unwrap()))
+            .unwrap();
+    let context = adroit_agents::AgentContext {
+        adroit: ADROIT.into(),
+        ..context
+    };
+    let (program, args, env) = adroit_agents::launch_in(
+        &context,
+        adroit_agents::adapter(agent).driven_args(&context).unwrap(),
+        vec![("ADROIT_TEST_OUT".into(), out.display().to_string())],
+    );
+    let status = std::process::Command::new(&program)
+        .args(&args)
+        .envs(env.iter().cloned())
         .env("ANTHROPIC_API_KEY", "inherited")
         .env("OPENAI_API_KEY", "inherited")
         .env("CODEX_ACCESS_TOKEN", "inherited")
@@ -216,16 +213,9 @@ fn a_profile_whose_launch_sets_its_own_login_s_state_directory_is_refused_naming
         .launch
         .env
         .insert("CODEX_HOME".into(), "/elsewhere".into());
-    let error = resolve(
-        &s,
-        StartRequest {
-            agent: Agent::Codex,
-            profile: Some("work".parse().unwrap()),
-            ..Default::default()
-        },
-        Path::new("/adroit"),
-    )
-    .unwrap_err();
+    let error =
+        adroit_host::programs::starting(&s, Some(Agent::Codex), Some(&"work".parse().unwrap()))
+            .unwrap_err();
     assert!(error.contains("cannot set `CODEX_HOME`"), "{error}");
 }
 
@@ -259,86 +249,21 @@ fn a_variable_of_a_family_a_login_of_its_own_removes_reaches_it_from_neither_the
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "fakes the agent with a shell script")]
-fn a_conversation_resumes_only_in_the_login_that_keeps_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("w");
-    let s = settings(Agent::Codex, &agent_program(dir.path()), &home, None);
-    let thread = "019f7a4b-fee9-74d3-9977-5bc9bb134d11";
-    let resume = |profile: &str, kept: Option<&Path>| {
-        resolve(
-            &s,
-            StartRequest {
-                agent: Agent::Codex,
-                profile: Some(profile.parse().unwrap()),
-                resume: Some(thread.into()),
-                home: kept.map(Path::to_path_buf),
-                ..Default::default()
-            },
-            Path::new("/adroit"),
-        )
-    };
-
-    let resumed = resume("work", Some(&home)).unwrap();
-    let words = resumed.spawn.args.join(" ");
-    assert!(
-        words.contains(&format!("in-own-login codex {}", home.display())),
-        "{words}"
-    );
-    assert!(words.contains(&format!("resume {thread}")), "{words}");
-    let error = resume("own", Some(&home)).unwrap_err();
-    assert_eq!(
-        error,
-        format!(
-            "conversation {thread} is kept in {}, which profile `own` does not run in",
-            home.display()
-        )
-    );
-    let error = resume("work", None).unwrap_err();
-    assert_eq!(
-        error,
-        format!(
-            "conversation {thread} is kept in its agent's own environment, which profile `work` does not run in"
-        )
-    );
-    assert!(
-        resume("gone", Some(&home))
-            .unwrap_err()
-            .contains("profile `gone` is not defined")
-    );
-}
-
-#[test]
-fn an_agent_the_settings_give_no_profile_starts_and_resumes_as_adroit_s_own_profile() {
+fn an_agent_the_settings_give_no_profile_starts_as_adroit_s_own_profile() {
     let only_claude = Settings::parse(
         "[[profiles]]\nid = \"claude\"\nagent = \"claude\"\n\n[[profiles]]\nid = \"claude-work\"\nagent = \"claude\"\n",
     )
     .unwrap();
-    let thread = "019f7a4b-fee9-74d3-9977-5bc9bb134d11";
-    let start = |profile: Option<&str>, resume: Option<&str>| {
-        resolve(
-            &only_claude,
-            StartRequest {
-                agent: Agent::Codex,
-                profile: profile.map(|p| p.parse().unwrap()),
-                resume: resume.map(String::from),
-                ..Default::default()
-            },
-            Path::new("/adroit"),
-        )
-    };
-
-    let started = start(None, None).unwrap();
-    let recorded = adroit_host::sessions::profile_tags(&"codex".parse().unwrap(), None);
+    let started = adroit_host::programs::starting(&only_claude, Some(Agent::Codex), None).unwrap();
+    assert_eq!(started.profile.as_str(), "codex");
     assert!(
-        recorded.iter().all(|t| started.spawn.tags.contains(t)),
-        "{:?}",
-        started.spawn.tags
+        adroit_host::programs::starting(
+            &only_claude,
+            Some(Agent::Codex),
+            Some(&"codex".parse().unwrap())
+        )
+        .is_ok()
     );
-    assert!(start(Some("codex"), None).is_ok());
-    let resumed = start(Some("codex"), Some(thread)).unwrap();
-    let words = resumed.spawn.args.join(" ");
-    assert!(words.contains(&format!("resume {thread}")), "{words}");
 }
 
 /// A program standing in for Codex's app server, which lists one model named
@@ -472,10 +397,6 @@ fn two_pi_profiles_start_side_by_side_each_with_its_own_logins_sessions_and_skil
         work[sessions + 1],
         home.join("sessions").display().to_string()
     );
-    // Both load adroit's extension and run Pi's own interface.
-    for lines in [&own, &work] {
-        assert!(has(lines, "-e") && has(lines, "regular"), "{lines:?}");
-    }
 }
 
 /// A program standing in for Pi's RPC mode, which lists one model named after
@@ -562,14 +483,6 @@ fn two_opencode_profiles_start_side_by_side_each_with_only_its_account_s_folders
         "ADROIT_OUTSIDE_XDG_DATA_HOME=/outside/data".into(),
     ] {
         assert!(has(&work, &line), "{line} {work:?}");
-    }
-    // Both run a server of their own on the conversation adroit chose.
-    for lines in [&own, &work] {
-        assert!(
-            has(lines, "--standalone") && has(lines, "--session"),
-            "{lines:?}"
-        );
-        assert!(has(lines, "--prompt=go"), "{lines:?}");
     }
 }
 

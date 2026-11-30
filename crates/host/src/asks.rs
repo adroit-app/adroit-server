@@ -8,17 +8,16 @@ use std::sync::Arc;
 
 use adroit_model::TerminalProgram;
 use adroit_model::time::now_ms;
-use adroit_protocol::{Answer, Ask, ConfigFile, FileText, HostPath, SessionStart, TerminalStart};
+use adroit_protocol::{Answer, Ask, ConfigFile, FileText, HostPath, TerminalStart};
 use tokio::sync::watch;
 
 use crate::delegation::app as delegation;
-use crate::execution::{COLS, ROWS, StartRequest, TerminalStartRequest, spawn_may_have_happened};
+use crate::execution::{COLS, ROWS, TerminalStartRequest, spawn_may_have_happened};
 use crate::scratch;
 use crate::serve::Asks;
 use crate::terminal_host::{self, Judged};
 use crate::watch::Watched;
-use crate::work_host::adroit_program;
-use crate::{daemon, held, pasted, programs, sessions, settings};
+use crate::{daemon, held, pasted, programs, settings};
 
 mod clone;
 mod logins;
@@ -35,11 +34,13 @@ pub(crate) fn asks(watched: Watched, judged: Arc<watch::Sender<Judged>>) -> Asks
     })
 }
 
+/// What a client is told that asks the work host of an agent in a terminal.
+const DRIVEN: &str = "agents run as driven sessions: open the session's stream, session/<id>, to start it or prompt it";
+
 async fn answer(watched: &Watched, judged: &watch::Sender<Judged>, ask: Ask) -> Answer {
     if matches!(
         &ask,
-        Ask::StartSession(_)
-            | Ask::StartTerminal(_)
+        Ask::StartTerminal(_)
             | Ask::OpenLogin { .. }
             | Ask::Clone { .. }
             | Ask::BringBack { .. }
@@ -64,13 +65,8 @@ async fn answer(watched: &Watched, judged: &watch::Sender<Judged>, ask: Ask) -> 
         Ask::Apply { .. } | Ask::MutationStatus { .. } | Ask::MutationEpoch => {
             Err("mutation admission belongs to the work connection".into())
         }
-        Ask::SubmitPrompt {
-            session,
-            agent,
-            text,
-            images,
-        } => submit_prompt(&session, agent, &text, &images).await,
-        Ask::StartSession(start) => start_session(watched, *start).await,
+        // Agents run as driven sessions, reached on their own streams.
+        Ask::SubmitPrompt { .. } | Ask::StartSession(_) => Err(DRIVEN.into()),
         Ask::StartTerminal(start) => start_terminal(watched, *start).await,
         Ask::TerminalHost => terminal_host::judged(judged.subscribe())
             .await
@@ -188,37 +184,6 @@ async fn blocking<T: Send + 'static>(
         .and_then(|done| done)
 }
 
-async fn submit_prompt(
-    session: &str,
-    agent: adroit_model::Agent,
-    text: &str,
-    images: &[PathBuf],
-) -> Result<Answer, String> {
-    let id = sessions::id_of(session).ok_or("invalid session ID")?;
-    let listed = daemon::daemon()
-        .sessions()
-        .await
-        .map_err(|e| e.to_string())?;
-    let actual = sessions::agents(&listed)
-        .find(|s| s.id == session)
-        .ok_or("the prompt's session no longer exists")?;
-    if actual.agent != agent {
-        return Err("the prompt's agent does not match the session".into());
-    }
-    let composed = crate::compose::compose(0, agent, text, images);
-    if composed.image_missing {
-        return Err("a prompt attachment is missing on the work machine".into());
-    }
-    match type_prompt(id, &composed.typing).await {
-        Ok(()) => {
-            // No pane of a window's took it as input.
-            let _ = crate::jobs::wrote([(id, 0)].into()).await;
-            Ok(Answer::Done)
-        }
-        Err(text) => Ok(Answer::Unconfirmed { text }),
-    }
-}
-
 fn failed_spawn(error: adroit_term::Error, context: &str) -> Result<Answer, String> {
     let text = format!("{context}: {error}");
     if crate::remote::active() && spawn_may_have_happened(&error) {
@@ -226,22 +191,6 @@ fn failed_spawn(error: adroit_term::Error, context: &str) -> Result<Answer, Stri
     } else {
         Err(text)
     }
-}
-
-pub(crate) async fn type_prompt(id: u128, steps: &[adroit_protocol::Typing]) -> Result<(), String> {
-    use adroit_protocol::Typing;
-    use adroit_term::Input;
-    let daemon = daemon::daemon();
-    let input: Vec<_> = steps
-        .iter()
-        .map(|step| match step {
-            Typing::Text { text } => Input::Text(text.clone()),
-            Typing::Paste { text } => Input::Paste(text.clone()),
-            Typing::Key { name } => Input::Key(adroit_model::Key::new(name)),
-            Typing::Pause { ms } => Input::Pause(std::time::Duration::from_millis((*ms).min(5000))),
-        })
-        .collect();
-    daemon.input(id, &input).await.map_err(|e| e.to_string())
 }
 
 /// The command `adroit <args>` run as in `cwd`: what it wrote, and its exit
@@ -303,85 +252,6 @@ fn here(place: HostPath) -> Result<PathBuf, String> {
             place.host.0
         )),
     }
-}
-
-/// Start the session `start` asks for, held, as the delegation store records
-/// it: a draft's in the scratch folder, made if need be, when it is there.
-async fn start_session(watched: &Watched, start: SessionStart) -> Result<Answer, String> {
-    let settings = settings::current();
-    let verb = if start.resume.is_some() {
-        "resume"
-    } else {
-        "start"
-    };
-    let name = start.name;
-    let at = here(start.cwd).map_err(|e| format!("cannot {verb} {name}: {e}"))?;
-    let cwd = if start.draft {
-        let root = settings::scratch_folder(&settings, &crate::paths::home());
-        scratch::start_dir(&at, &root)
-            .map_err(|e| format!("cannot make the scratch folder for {name}: {e}"))?
-    } else {
-        at
-    };
-    let request = StartRequest {
-        agent: start.agent,
-        profile: start.profile,
-        name: name.clone(),
-        name_given: start.name_given,
-        cwd,
-        model: start.model,
-        permissions: start.permissions,
-        prompt: start.prompt,
-        images: start.images,
-        resume: start.resume,
-        home: start.home,
-        env: daemon::agent_env(),
-        started_ms: now_ms(),
-        ..Default::default()
-    };
-    let resumed = verb == "resume";
-    let (resolved, recorded) = delegation::prepare(
-        &delegation::root(),
-        &settings,
-        request,
-        None,
-        &adroit_program(),
-    )
-    .await
-    .map_err(|e| {
-        if resumed {
-            format!("cannot resume {name}: {e}")
-        } else {
-            e
-        }
-    })?;
-    let mut spawn = resolved.spawn;
-    (spawn.cols, spawn.rows) = size(start.cols, start.rows);
-    let terminal_host = daemon::daemon();
-    let id = match terminal_host.spawn_held(spawn).await {
-        Ok(id) => id,
-        Err(e) => {
-            if crate::remote::active() && spawn_may_have_happened(&e) {
-                return failed_spawn(e, &format!("cannot {verb} {name}"));
-            }
-            recorded.failed().await;
-            return Err(format!("cannot {verb} {name}: {e}"));
-        }
-    };
-    if let Err(e) = recorded.attach(id).await {
-        let _ = terminal_host.end(id).await;
-        if crate::remote::active() {
-            return Ok(Answer::Unconfirmed {
-                text: format!("cannot confirm starting {name}: {e}"),
-            });
-        }
-        return Err(format!("cannot {verb} {name}: {e}"));
-    }
-    held::hold(id).await;
-    watched.relist();
-    Ok(Answer::Session {
-        id: sessions::hex(id),
-    })
 }
 
 /// Start the shell, Neovim or command `start` asks for, held, and list it at

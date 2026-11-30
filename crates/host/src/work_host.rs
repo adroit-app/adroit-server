@@ -394,9 +394,7 @@ pub(crate) fn ran(
 async fn asked(socket: &Path, ask: Ask) -> std::result::Result<Answer, Unanswered> {
     if paired() {
         let waits = match &ask {
-            Ask::Run { args, .. } => {
-                crate::terminals::waits_for(args)
-            }
+            Ask::Run { args, .. } => crate::terminals::waits_for(args),
             _ => None,
         };
         let limit = Duration::from_secs(30) + waits.unwrap_or_default();
@@ -618,7 +616,6 @@ async fn delegation() {
         match crate::delegation::service::Service::start(
             &root,
             crate::daemon::daemon(),
-            adroit_program(),
             crate::settings::try_load,
             sessions.clone(),
         )

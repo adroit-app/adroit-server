@@ -4,7 +4,6 @@
 //! sight, reading once what several windows show, and recording what it
 //! read as changes of the work.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -19,7 +18,6 @@ mod commands;
 mod config;
 mod context;
 mod conversation;
-mod dialog;
 mod entries;
 mod github;
 mod history;
@@ -50,19 +48,17 @@ pub struct Watched {
     again: watch::Receiver<u64>,
     relist: watch::Receiver<u64>,
     commands: watch::Receiver<u64>,
-    inputs: watch::Receiver<BTreeMap<u128, u64>>,
 }
 
 impl Watched {
     pub fn new(host: Arc<Mutex<Host>>, events: Outbox) -> Self {
-        let (seen, again, relist, commands, inputs) = {
+        let (seen, again, relist, commands) = {
             let host = lock(&host);
             (
                 host.seen(),
                 host.again(),
                 host.relist(),
                 host.commands_wanted(),
-                host.inputs(),
             )
         };
         Self {
@@ -72,7 +68,6 @@ impl Watched {
             again,
             relist,
             commands,
-            inputs,
         }
     }
 
@@ -84,11 +79,6 @@ impl Watched {
     /// What every window shows now.
     fn sights(&self) -> Vec<Sight> {
         self.seen.borrow().iter().map(|s| s.sight.clone()).collect()
-    }
-
-    /// When the user last typed into each session, by its terminal.
-    fn inputs(&self) -> BTreeMap<u128, u64> {
-        self.inputs.borrow().clone()
     }
 
     pub(crate) fn host(&self) -> MutexGuard<'_, Host> {
@@ -279,23 +269,15 @@ pub fn start_config(watched: Watched) {
 
 /// Every watcher, run in the background for as long as the process lives.
 pub fn start(watched: Watched) {
-    let (jobs, histories, redraws, quits) = {
+    let (jobs, histories, quits) = {
         let mut host = watched.host();
-        (
-            host.take_jobs(),
-            host.take_histories(),
-            host.take_redraws(),
-            host.take_quits(),
-        )
+        (host.take_jobs(), host.take_histories(), host.take_quits())
     };
     if let Some(jobs) = jobs {
         crate::environment::spawn(crate::jobs::run(watched.clone(), jobs));
     }
     if let Some(histories) = histories {
         crate::environment::spawn(history::watch(watched.clone(), histories));
-    }
-    if let Some(redraws) = redraws {
-        crate::environment::spawn(dialog::watch(watched.clone(), redraws));
     }
     if let Some(quits) = quits {
         crate::environment::spawn(crate::jobs::quit(quits));

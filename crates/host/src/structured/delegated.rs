@@ -726,6 +726,56 @@ mod tests {
         assert!(read_only.claude().read_only.is_some());
     }
 
+    /// What the driver of `agent`'s session asked `permissions` is started
+    /// with: its options, and its environment.
+    fn driven_with(
+        agent: Agent,
+        permissions: AgentPermissions,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let mut asked = recording(None, Some(permissions));
+        asked.agent = agent;
+        let context = resolved(&Settings::default(), &asked).unwrap();
+        let state = tempfile::tempdir().unwrap();
+        given_to(&context, state.path())
+    }
+
+    #[test]
+    fn a_read_only_claude_code_is_denied_its_editing_tools_and_writes_to_its_folder() {
+        let (options, _) = driven_with(Agent::Claude, AgentPermissions::ReadOnly);
+        let args = handed(&options);
+        let denied = &args[args.iter().position(|a| a == "--disallowedTools").unwrap() + 1];
+        assert!(
+            denied.contains("Edit") && denied.contains("Write"),
+            "{denied}"
+        );
+        assert!(args.iter().any(|a| a == "--settings"), "{args:?}");
+    }
+
+    #[test]
+    fn a_read_only_pi_is_given_the_tools_that_read_and_adroit_s() {
+        let (options, _) = driven_with(Agent::Pi, AgentPermissions::ReadOnly);
+        let args = handed(&options);
+        let tools = &args[args.iter().position(|a| a == "--tools").unwrap() + 1];
+        assert_eq!(
+            tools,
+            &format!(
+                "{},{}",
+                adroit_agents::pi::READ_ONLY_TOOLS.join(","),
+                launch::TOOLS
+            )
+        );
+    }
+
+    #[test]
+    fn custom_permissions_of_another_agent_are_refused() {
+        let codex = adroit_model::CustomPermissions::Codex {
+            approval_policy: "never".into(),
+            sandbox_mode: "read-only".into(),
+        };
+        let asked = recording(None, Some(AgentPermissions::Custom(Box::new(codex))));
+        assert!(resolved(&Settings::default(), &asked).is_err());
+    }
+
     #[test]
     fn a_permission_mode_named_wins_over_the_permissions() {
         let mut asked = recording(Some("careful"), Some(AgentPermissions::ReadOnly));

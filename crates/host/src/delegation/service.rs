@@ -5,7 +5,6 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use adroit_model::ModelCatalog;
@@ -19,7 +18,6 @@ mod commands;
 mod fixtures;
 mod models;
 mod serve;
-mod trust;
 mod watcher;
 
 pub use serve::envelope;
@@ -27,17 +25,11 @@ pub(crate) use serve::next_message_but;
 
 type SettingsSource = Arc<dyn Fn() -> std::result::Result<Settings, String> + Send + Sync>;
 
-/// How long a session may start without becoming ready or showing a dialog
-/// before it shows as stalled.
-pub(crate) const STALL: Duration = Duration::from_secs(60);
-
 #[derive(Clone)]
 pub struct Context {
     store: Arc<Mutex<Store>>,
     models: Arc<Mutex<ModelCatalog>>,
     daemon: Daemon,
-    program: PathBuf,
-    root: PathBuf,
     settings: SettingsSource,
     /// The sessions this work host drives, which a session's start opens
     /// among; none while they cannot be driven.
@@ -93,7 +85,6 @@ impl Service {
     pub async fn start(
         root: &Path,
         daemon: Daemon,
-        program: PathBuf,
         settings: impl Fn() -> std::result::Result<Settings, String> + Send + Sync + 'static,
         sessions: Option<Arc<crate::structured::Sessions>>,
     ) -> Result<Self> {
@@ -106,8 +97,6 @@ impl Service {
             store: Arc::new(Mutex::new(store)),
             models,
             daemon,
-            program,
-            root: root.to_path_buf(),
             settings: Arc::new(settings),
             sessions,
         };

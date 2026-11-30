@@ -9,7 +9,6 @@ pub mod awake;
 pub mod cli;
 mod command;
 mod completion;
-pub mod compose;
 pub mod config;
 pub mod daemon;
 pub mod delegation;

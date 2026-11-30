@@ -103,15 +103,6 @@ pub struct HistoryAsk {
     pub project: PathBuf,
 }
 
-/// A window drew the screen of `session`, whose prompt goes to `agent`,
-/// anew.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Redrawn {
-    pub window: WindowId,
-    pub session: String,
-    pub agent: Agent,
-}
-
 /// What a window shows, with the session it shows as the host lists it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Seen {
@@ -120,13 +111,11 @@ pub struct Seen {
 }
 
 /// What the host holds for one window: the work as that window was sent
-/// it, what it shows, and when it last saw the user type into each
-/// session.
+/// it, and what it shows.
 #[derive(Debug, Clone, Default)]
 struct Shown {
     work: Work,
     seen: Seen,
-    inputs: BTreeMap<u128, u64>,
 }
 
 impl Shown {
@@ -154,17 +143,10 @@ pub struct Host {
     relist: watch::Sender<u64>,
     /// Raised each time a window asks for the commands `/` offers again.
     commands: watch::Sender<u64>,
-    /// When the user last typed into each session any window shows, by its
-    /// terminal.
-    inputs: watch::Sender<BTreeMap<u128, u64>>,
     /// The histories windows ask for, and where they wait until the host's
     /// watchers start.
     history: mpsc::UnboundedSender<HistoryAsk>,
     histories: Option<mpsc::UnboundedReceiver<HistoryAsk>>,
-    /// The screens windows drew anew, and where they wait until the host's
-    /// watchers start.
-    redrawn: mpsc::UnboundedSender<Redrawn>,
-    redraws: Option<mpsc::UnboundedReceiver<Redrawn>>,
     /// What windows asked carried out in the background, each with the
     /// window that asked, and where they wait until the host's watchers
     /// start.
@@ -186,7 +168,6 @@ impl Host {
     pub fn new(work: Work) -> Self {
         let (jobs, queued) = mpsc::unbounded_channel();
         let (history, histories) = mpsc::unbounded_channel();
-        let (redrawn, redraws) = mpsc::unbounded_channel();
         let (quit, quits) = mpsc::unbounded_channel();
         Self {
             work,
@@ -195,11 +176,8 @@ impl Host {
             again: watch::Sender::new(0),
             relist: watch::Sender::new(0),
             commands: watch::Sender::new(0),
-            inputs: watch::Sender::new(BTreeMap::new()),
             history,
             histories: Some(histories),
-            redrawn,
-            redraws: Some(redraws),
             jobs,
             queued: Some(queued),
             quit,
@@ -231,12 +209,6 @@ impl Host {
         self.commands.subscribe()
     }
 
-    /// When the user last typed into each session, the latest any window
-    /// said.
-    pub fn inputs(&self) -> watch::Receiver<BTreeMap<u128, u64>> {
-        self.inputs.subscribe()
-    }
-
     /// The requests to carry out in the background, each with the window
     /// that asked, taken once by what carries them out.
     pub(crate) fn take_jobs(&mut self) -> Option<mpsc::UnboundedReceiver<(WindowId, Request)>> {
@@ -246,11 +218,6 @@ impl Host {
     /// The histories windows ask for, taken once by what reads them.
     pub(crate) fn take_histories(&mut self) -> Option<mpsc::UnboundedReceiver<HistoryAsk>> {
         self.histories.take()
-    }
-
-    /// The screens windows draw anew, taken once by what looks at them.
-    pub(crate) fn take_redraws(&mut self) -> Option<mpsc::UnboundedReceiver<Redrawn>> {
-        self.redraws.take()
     }
 
     /// The terminals of the Neovims to ask to quit, once.
@@ -325,38 +292,11 @@ impl Host {
                 let _ = self.jobs.send((window, job));
                 Vec::new()
             }
-            Request::Redrawn { session, agent } => {
-                let _ = self.redrawn.send(Redrawn {
-                    window,
-                    session,
-                    agent,
-                });
-                Vec::new()
-            }
+            // What a window says of an agent's screen and what it types into
+            // one, which agents in terminals took; they run driven now.
+            Request::Redrawn { .. } | Request::Compose { .. } | Request::Typed { .. } => Vec::new(),
             Request::CommandsWanted => {
                 self.commands.send_modify(|n| *n += 1);
-                Vec::new()
-            }
-            Request::Compose {
-                asked,
-                agent,
-                text,
-                images,
-            } => {
-                let composed = crate::compose::compose(asked, agent, &text, &images);
-                let composed = PromptChange::Composed { composed };
-                self.record_for(window, [composed]).into_iter().collect()
-            }
-            Request::Typed { inputs, entered } => {
-                if !entered.is_empty() {
-                    let entered = Request::Typed {
-                        inputs: BTreeMap::new(),
-                        entered,
-                    };
-                    let _ = self.jobs.send((window, entered));
-                }
-                self.shown(window).inputs = inputs;
-                self.publish_inputs();
                 Vec::new()
             }
             Request::TerminalOpened { terminal } => self.terminal_opened(terminal),
@@ -388,7 +328,6 @@ impl Host {
             return;
         }
         self.publish();
-        self.publish_inputs();
         self.prune();
     }
 
@@ -445,20 +384,6 @@ impl Host {
     fn publish(&self) {
         let now: Vec<Seen> = self.windows.values().map(|s| s.seen.clone()).collect();
         self.seen.send_if_modified(|was| {
-            let changed = *was != now;
-            *was = now;
-            changed
-        });
-    }
-
-    /// Tell the lister the latest typing any window saw into each session.
-    fn publish_inputs(&self) {
-        let mut now = BTreeMap::new();
-        for (id, at) in self.windows.values().flat_map(|s| &s.inputs) {
-            let latest = now.entry(*id).or_insert(*at);
-            *latest = (*latest).max(*at);
-        }
-        self.inputs.send_if_modified(|was| {
             let changed = *was != now;
             *was = now;
             changed

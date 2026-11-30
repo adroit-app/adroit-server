@@ -188,7 +188,6 @@ impl Failure {
             }
         }
     }
-
 }
 
 impl From<std::io::Error> for Failure {
@@ -402,5 +401,4 @@ mod tests {
         assert_eq!(parse(&args(&["find why"])), None);
         assert_eq!(parse(&args(&["--dir"])), None);
     }
-
 }

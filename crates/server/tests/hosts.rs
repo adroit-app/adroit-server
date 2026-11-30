@@ -657,4 +657,3 @@ fn profile_agents_and_work_settings_are_scoped_and_stale_saves_are_refused() {
     let _personal = environment_link(hosts.0.path(), "personal", Some("/personal-work"));
     let _work = environment_link(hosts.0.path(), "work", Some("/work-folder"));
 }
-

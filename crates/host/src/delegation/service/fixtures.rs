@@ -50,8 +50,6 @@ pub(super) fn watching(
         store: Arc::new(Mutex::new(store)),
         models: Default::default(),
         daemon: Daemon::new(dir.path().join("unused.sock")),
-        program: "/adroit".into(),
-        root: dir.path().into(),
         settings: Arc::new(|| Ok(Settings::default())),
         sessions: None,
     };

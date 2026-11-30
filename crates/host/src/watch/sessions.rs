@@ -32,9 +32,9 @@ pub(super) async fn watch(mut watched: Watched) {
     let mut ran = Ran::default();
     loop {
         let read = {
-            let (daemon, inputs) = (daemon.clone(), watched.inputs());
+            let daemon = daemon.clone();
             within(READING, async move {
-                let read = read_sessions(&daemon, &inputs).await?;
+                let read = read_sessions(&daemon, &BTreeMap::new()).await?;
                 // Listed all the same when the store cannot be read: what
                 // waits is only offered.
                 let interrupted = crate::restore::waiting(&daemon).await.unwrap_or_default();

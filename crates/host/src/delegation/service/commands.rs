@@ -3,13 +3,11 @@
 use std::time::Duration;
 
 use adroit_model::timeline::{Entry, Timeline};
-use adroit_term::tags;
 use serde_json::Value;
 
 use super::Context;
 use super::serve::answer;
 use crate::delegation::{Code, Error, Result, Session, protocol};
-use crate::starting::Stage;
 
 /// Make the changes the caller's agent asks of its timeline and journal
 /// them; the trees as they now stand, with each change that could not be
@@ -89,30 +87,9 @@ pub(super) async fn rename(
     }
     let label = adroit_model::naming::label_of(&asked.name)
         .ok_or_else(|| Error::new(Code::Invalid, "the name holds no letters or digits"))?;
-    if let Some((sessions, driven)) = driven(context, caller) {
-        sessions.rename(&driven, &label, false).await?;
-        return answer(protocol::Renamed { name: label });
-    }
-    let terminal = caller
-        .terminal
-        .ok_or_else(|| Error::new(Code::Refused, "the session has no terminal yet"))?;
-    let listed = context.daemon.sessions().await.map_err(Error::storage)?;
-    let name = crate::starting::fresh_name(&label, &listed, Some(terminal));
-    let held = listed
-        .iter()
-        .find(|s| s.id == terminal)
-        .map(|s| tags::holding(&s.tags, crate::sessions::NAME))
-        .unwrap_or_default();
-    context
-        .daemon
-        .tag(terminal, tags::tagged(crate::sessions::NAME, &name), held)
-        .await
-        .map_err(Error::storage)?;
-    let (id, kept) = (caller.id, name.clone());
-    context
-        .call(move |store| store.rename(id, &kept, false))
-        .await?;
-    answer(protocol::Renamed { name })
+    let (sessions, driven) = driven(context, caller)?;
+    sessions.rename(&driven, &label, false).await?;
+    answer(protocol::Renamed { name: label })
 }
 
 /// How long a session closing itself runs on once it is answered, for its
@@ -123,32 +100,12 @@ const CLOSING: Duration = Duration::from_secs(1);
 /// answered: ending it at once would cut its agent off before the answer
 /// reached it, and the agent would show the call as failed.
 pub(super) async fn close(context: &Context, caller: &Session) -> Result<Value> {
-    if let Some((sessions, driven)) = driven(context, caller) {
-        // Its record ends as the driver does.
-        crate::environment::spawn(async move {
-            tokio::time::sleep(CLOSING).await;
-            if let Err(error) = sessions.stop(&driven).await {
-                tracing::warn!(session = %driven, %error, "cannot stop a driven session that closed itself");
-            }
-        });
-        return answer(protocol::Closing { closing: true });
-    }
-    let terminal = caller
-        .terminal
-        .ok_or_else(|| Error::new(Code::Refused, "the session has no terminal yet"))?;
-    let (context, id) = (context.clone(), caller.id);
+    let (sessions, driven) = driven(context, caller)?;
+    // Its record ends as the driver does.
     crate::environment::spawn(async move {
         tokio::time::sleep(CLOSING).await;
-        if let Err(error) = context.daemon.end(terminal).await {
-            tracing::warn!(%id, %error, "cannot end a session that closed itself");
-            return;
-        }
-        if let Err(error) = context.call(move |store| store.end(id)).await {
-            tracing::warn!(
-                %id,
-                %error,
-                "cannot record a session that closed itself as ended"
-            );
+        if let Err(error) = sessions.stop(&driven).await {
+            tracing::warn!(session = %driven, %error, "cannot stop a driven session that closed itself");
         }
     });
     answer(protocol::Closing { closing: true })
@@ -276,54 +233,30 @@ pub(super) async fn start(
             dir,
         });
     }
-    let listed = context.daemon.sessions().await.map_err(Error::storage)?;
-    let request = crate::execution::StartRequest {
-        agent,
-        profile: Some(profile),
-        model: start.model,
-        name: crate::starting::name_for(start.name.as_deref(), &prompt, &listed),
-        prompt,
-        permissions: start.permissions.unwrap_or_default(),
-        env: crate::daemon::agent_env(),
-        started_ms: crate::delegation::now_ms(),
-        show: !start.background,
-        ..Default::default()
-    };
-    let place = crate::starting::Place {
-        dir,
-        worktree: start.worktree,
-        base: start.base,
-    };
-    let host = crate::starting::Host {
-        daemon: &context.daemon,
-        root: &context.root,
-        program: &context.program,
-    };
-    let started = crate::starting::start(host, &settings, Some(caller.id), place, request)
-        .await
-        .map_err(|failure| {
-            let code = match failure.stage {
-                Stage::Refused => Code::Invalid,
-                Stage::NotStarted | Stage::MayHaveRun => Code::Storage,
-            };
-            Error::new(code, failure.message)
-        })?;
-    answer(protocol::Started {
-        id: started.recorded.id,
-        code: started.recorded.code,
-        name: started.name,
-        dir: started.dir,
-    })
+    Err(Error::new(
+        Code::Storage,
+        "the work host drives no sessions: its keeper could not be started",
+    ))
 }
 
-/// The work host's driven session the caller is, when it is one.
+/// The work host's driven session the caller is.
 fn driven(
     context: &Context,
     caller: &Session,
-) -> Option<(std::sync::Arc<crate::structured::Sessions>, String)> {
-    let sessions = context.sessions.clone()?;
-    let driven = sessions.driven(caller.id)?;
-    Some((sessions, driven))
+) -> Result<(std::sync::Arc<crate::structured::Sessions>, String)> {
+    let sessions = context.sessions.clone().ok_or_else(|| {
+        Error::new(
+            Code::Storage,
+            "the work host drives no sessions: its keeper could not be started",
+        )
+    })?;
+    let driven = sessions.driven(caller.id).ok_or_else(|| {
+        Error::new(
+            Code::Refused,
+            "the session is not one this work host drives",
+        )
+    })?;
+    Ok((sessions, driven))
 }
 
 /// The sessions that have not ended, narrowed as `filter` asks.

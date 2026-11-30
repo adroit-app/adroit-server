@@ -265,7 +265,12 @@ fn remote_jobs_cannot_change_another_environments_terminal_by_runtime_id() {
                 }
             }).await.unwrap();
             let shown = format!("{answer:?}");
-            assert!(matches!(answer, Answer::Mutation { status: MutationState::Result { answer } } if matches!(*answer, Answer::Failed { ref text } if text == "the session belongs to another working environment")), "job {index} was not refused by ownership: {shown}");
+            // What only an agent in a terminal took is refused whatever it names.
+            let why = match index {
+                0 | 4 => "the session belongs to another working environment",
+                _ => "agents run as driven sessions: ask it of the session on its stream, session/<id>",
+            };
+            assert!(matches!(answer, Answer::Mutation { status: MutationState::Result { answer } } if matches!(*answer, Answer::Failed { ref text } if text == why)), "job {index} was not refused as it should be: {shown}");
             let listed = daemon.sessions().await.unwrap();
             assert!(listed.iter().any(|s| s.id == id && !s.exited));
             assert!(!listed.iter().any(|s| s.tags.contains(&"adroit.name=foreign".to_string())));
