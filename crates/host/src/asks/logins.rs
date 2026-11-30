@@ -45,14 +45,10 @@ pub(super) async fn delete_login(profile: &ProfileId) -> Result<Answer, String> 
         ));
     }
     unused_by_profiles(found, &settings)?;
-    // Every environment's records, as their sessions may run in any login.
-    let running: Vec<crate::delegation::Session> =
-        crate::delegation::app::sessions(&crate::delegation::app::root())
+    let running =
+        crate::delegation::app::running_everywhere(&adroit_model::paths::instance_state())
             .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|s| !s.ended)
-            .collect();
+            .map_err(|e| e.to_string())?;
     unused(found.label(), &home, &running)?;
     match tokio::fs::remove_dir_all(&home).await {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

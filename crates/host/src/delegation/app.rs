@@ -12,6 +12,33 @@ pub fn root() -> PathBuf {
     crate::paths::instance_state().join("delegation")
 }
 
+/// Where each environment the host whose state is `state` serves keeps its
+/// delegation state, its own first.
+pub fn roots(state: &Path) -> Vec<PathBuf> {
+    crate::environment::served(state, &Default::default())
+        .into_iter()
+        .map(|served| match served.id {
+            None => state.join("delegation"),
+            Some(id) => state.join("environments").join(id).join("state/delegation"),
+        })
+        .collect()
+}
+
+/// The sessions every environment the host whose state is `state` serves
+/// records as running, as a login another environment's profile uses may be
+/// the one a session runs in. An environment that never kept a record is
+/// left without one.
+pub async fn running_everywhere(state: &Path) -> Result<Vec<super::Session>> {
+    let mut running = Vec::new();
+    for root in roots(state) {
+        if !database(&root).exists() {
+            continue;
+        }
+        running.extend(sessions(&root).await?.into_iter().filter(|s| !s.ended));
+    }
+    Ok(running)
+}
+
 pub fn database(root: &Path) -> PathBuf {
     root.join("state.sqlite3")
 }
@@ -288,5 +315,48 @@ mod tests {
             (false, "Famulen (outside Adroit)")
         );
         assert!(peers(shown.id, &all, &[request]).is_empty());
+    }
+    /// Records a session called `name` running in the login `home` at the
+    /// delegation root `root`.
+    fn running(root: &Path, name: &str, home: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        let mut store = Store::open(&database(root)).unwrap();
+        store
+            .register(super::super::store::NewSession {
+                parent: None,
+                agent: adroit_model::Agent::Claude,
+                profile: adroit_model::profile::ProfileId::builtin(adroit_model::Agent::Claude),
+                home: Some(home.into()),
+                name: name.into(),
+                cwd: "/repo".into(),
+                launch: Settings::default(),
+                model: None,
+                permissions: Default::default(),
+                started_ms: 1,
+                name_given: false,
+                code: None,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_sessions_running_are_read_from_every_environment_s_records() {
+        let state = tempfile::tempdir().unwrap();
+        let state = state.path();
+        running(&state.join("delegation"), "mine", "/logins/a");
+        running(
+            &state.join("environments/work/state/delegation"),
+            "work's",
+            "/logins/a",
+        );
+        std::fs::create_dir_all(state.join("environments/fresh")).unwrap();
+        let names: Vec<String> = running_everywhere(state)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["mine", "work's"]);
+        assert!(!database(&state.join("environments/fresh/state/delegation")).exists());
     }
 }
