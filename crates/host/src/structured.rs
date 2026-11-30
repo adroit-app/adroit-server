@@ -917,6 +917,7 @@ impl Sessions {
         });
         let recording = Recording {
             id,
+            profile: asked.profile.cloned(),
             agent: known,
             dir: std::path::Path::new(dir),
             name,
@@ -944,6 +945,7 @@ impl Sessions {
             permission_mode: opening.permission_mode,
             parent: Some(opening.parent),
             name_given: opening.name_given,
+            profile: Some(opening.profile),
         };
         self.start(id, opening.agent, opening.dir, asked, None)
             .await?;
@@ -1022,6 +1024,9 @@ struct Asked<'a> {
     parent: Option<adroit_model::SessionId>,
     /// Whether a person gave its name.
     name_given: bool,
+    /// The profile of the user's settings it runs under; the agent's
+    /// default when none is named.
+    profile: Option<&'a adroit_model::profile::ProfileId>,
 }
 
 /// What another session opens a driven session with.
@@ -1034,6 +1039,7 @@ pub struct Opening<'a> {
     pub permission_mode: Option<&'a str>,
     pub parent: adroit_model::SessionId,
     pub prompt: &'a str,
+    pub profile: &'a adroit_model::profile::ProfileId,
 }
 
 /// The answer to the request `id` asking for `what`, which this server does

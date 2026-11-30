@@ -251,6 +251,7 @@ pub(super) async fn start(
             permission_mode: mode.as_deref(),
             parent: caller.id,
             prompt: &prompt,
+            profile: &profile,
         };
         let kept = sessions
             .open(&id, opening)
@@ -316,14 +317,18 @@ fn driven(
 /// The permission mode a session `start` asks for runs in when it is driven,
 /// none for the user's own; none at all when only a session in a terminal
 /// can be started as asked: in a new worktree, from a profile of a login of
-/// its own, which a driver does not run in, or with permissions a driver
-/// cannot give its agent.
+/// its own or one that launches its agent its own way, neither of which a
+/// driver runs, or with permissions a driver cannot give its agent.
 fn driven_mode(
     start: &protocol::Start,
     chosen: &adroit_agents::AgentContext,
 ) -> Option<Option<String>> {
     use adroit_model::{AgentPermissions, CustomPermissions};
-    if start.worktree || chosen.home.is_some() {
+    // A driver runs the agent's own program in the work host's environment:
+    // a profile that runs it another way would run as the default.
+    let as_it_comes = chosen.launch == adroit_model::config::Launch::default()
+        && chosen.options == adroit_model::profile::AgentOptions::of(chosen.agent());
+    if start.worktree || chosen.home.is_some() || !as_it_comes {
         return None;
     }
     match (chosen.agent(), start.permissions.as_ref()) {

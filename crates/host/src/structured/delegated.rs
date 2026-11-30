@@ -52,6 +52,9 @@ pub struct Recording<'a> {
     pub name_given: bool,
     pub model: Option<String>,
     pub parent: Option<SessionId>,
+    /// The profile of the user's settings it runs under; the agent's
+    /// default when none is named.
+    pub profile: Option<adroit_model::profile::ProfileId>,
 }
 
 /// What a driver is started with for its session to take part.
@@ -89,7 +92,11 @@ impl Delegating {
     /// start, and says how its driver starts for it to take part.
     pub async fn record(&self, recording: Recording<'_>) -> Result<Launch, String> {
         let settings = self.settings().await?;
-        let context = crate::programs::starting(&settings, Some(recording.agent), None)?;
+        let context = crate::programs::starting(
+            &settings,
+            Some(recording.agent),
+            recording.profile.as_ref(),
+        )?;
         let profile = context.profile.as_str().to_string();
         let new = NewSession {
             parent: recording.parent,
@@ -190,8 +197,9 @@ impl Delegating {
     /// Records the conversation the agent of the session `id` holds, which
     /// tells its own conversation from its subagents'.
     pub async fn learn(&self, id: SessionId, conversation: String) {
-        let learned =
-            with_store(&self.root, move |store| store.learn_conversation(id, &conversation));
+        let learned = with_store(&self.root, move |store| {
+            store.learn_conversation(id, &conversation)
+        });
         if let Err(error) = learned.await {
             tracing::warn!(%id, %error, "cannot record a driven session's conversation");
         }
@@ -215,9 +223,9 @@ impl Delegating {
             .is_ok_and(|settings| settings.delegation.requests);
         with_store(&self.root, move |store| {
             Ok(
-                service::next_message_but(store, id, requests, &handed)?.map(|(message, sender)| {
-                    (message.id, service::envelope(&message, sender.as_ref()))
-                }),
+                service::next_message_but(store, id, requests, &handed)?.map(
+                    |(message, sender)| (message.id, service::envelope(&message, sender.as_ref())),
+                ),
             )
         })
         .await
