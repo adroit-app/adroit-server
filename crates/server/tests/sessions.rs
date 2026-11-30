@@ -393,7 +393,9 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
                 command: vec![
                     codex.to_string_lossy().into_owned(),
                     "resume".into(),
-                    "th".into()
+                    "th".into(),
+                    // As a session in a terminal resumes it.
+                    "--no-alt-screen".into()
                 ],
             }
         );

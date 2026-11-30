@@ -31,6 +31,12 @@ pub struct Kept {
     /// The profile of the user's settings it runs under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The permissions it was started with; none for its profile's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<AgentPermissions>,
+    /// Claude Code's own permission mode it was started in, over them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// Where this work host keeps delegation, the adroit its driven sessions
@@ -160,10 +166,48 @@ impl Delegating {
                 parent,
                 parent_code,
                 profile: Some(profile),
+                permissions: recording.permissions.clone(),
+                permission_mode: recording.permission_mode.clone(),
             },
             args,
             env,
         })
+    }
+
+    /// The command, run in a terminal in its folder `dir`, that resumes the
+    /// session `kept`'s `conversation` in its `agent`'s TUI as it was started:
+    /// under its profile, with its permissions, `program` standing in for a
+    /// launch that names none.
+    pub async fn tui(
+        &self,
+        kept: &Kept,
+        agent: Agent,
+        dir: &Path,
+        conversation: &str,
+        program: Option<PathBuf>,
+    ) -> Result<Vec<String>, String> {
+        let settings = self.settings().await?;
+        let profile = kept
+            .profile
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error| format!("the profile is no profile id: {error}"))?;
+        let recording = Recording {
+            id: kept.id,
+            agent,
+            dir,
+            name: String::new(),
+            name_given: true,
+            model: None,
+            parent: kept.parent,
+            profile,
+            permissions: kept.permissions.clone(),
+            permission_mode: kept.permission_mode.clone(),
+            program,
+        };
+        let context = resolved(&settings, &recording)?;
+        tui_command(&context, conversation)
     }
 
     /// The folder of its own the scratch session `id` runs in, under the
@@ -208,6 +252,10 @@ impl Delegating {
                 parent: session.parent,
                 parent_code,
                 profile: Some(session.profile.as_str().to_string()),
+                // Recorded so, none and the default are one.
+                permissions: (session.permissions != AgentPermissions::Default)
+                    .then(|| session.permissions.clone()),
+                permission_mode: None,
             }))
         })
         .await
@@ -347,6 +395,29 @@ fn plain(context: &mut adroit_agents::AgentContext) {
 
 /// Variables, as a process is given them.
 type Variables = Vec<(String, String)>;
+
+/// The command, run in a terminal, that resumes `conversation` in the TUI of
+/// the agent of `context` as its profile launches it and its options say:
+/// its variables set by `env` ahead of it, as a command alone cannot carry
+/// them.
+fn tui_command(
+    context: &adroit_agents::AgentContext,
+    conversation: &str,
+) -> Result<Vec<String>, String> {
+    let agent = context.agent();
+    let args = adroit_agents::adapter(agent)
+        .resume_args(context, conversation)
+        .ok_or_else(|| format!("{} cannot resume a conversation", agent.label()))?;
+    let (program, args, env) = adroit_agents::launch_in(context, args, Vec::new());
+    let mut command = Vec::new();
+    if !env.is_empty() {
+        command.push("env".to_string());
+        command.extend(env.into_iter().map(|(name, value)| format!("{name}={value}")));
+    }
+    command.push(program);
+    command.extend(args);
+    Ok(command)
+}
 
 /// The driver's options and environment that run the agent of `context` as
 /// its profile launches it, give it Adroit's MCP server, run as
@@ -506,6 +577,33 @@ mod tests {
         let args = handed(&options);
         assert_eq!(&args[..3], ["-l", "-i", "-c"]);
         assert!(args.contains(&"codex".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn a_session_s_tui_resumes_its_conversation_under_its_profile_and_permissions() {
+        let mut context = builtin(Agent::Codex);
+        context
+            .launch
+            .env
+            .insert("CODEX_HOME".into(), "/work/codex".into());
+        context.codex_mut().unwrap().sandbox_mode = "read-only".into();
+        let command = tui_command(&context, "th").unwrap();
+        assert_eq!(&command[..5], ["env", "CODEX_HOME=/work/codex", "codex", "resume", "th"]);
+        let joined = command.join(" ");
+        assert!(joined.contains("--sandbox read-only"), "{joined}");
+    }
+
+    #[test]
+    fn a_session_s_tui_in_a_login_of_its_own_runs_there() {
+        let home = tempfile::tempdir().unwrap();
+        let mut context = builtin(Agent::Claude);
+        context.home = Some(home.path().join("work"));
+        context.adroit = "/bin/adroit".into();
+        let command = tui_command(&context, "c-1").unwrap();
+        let at = command.iter().position(|word| word == "/bin/adroit").unwrap();
+        assert!(command[..at].iter().skip(1).all(|word| word.contains('=')), "{command:?}");
+        assert_eq!(command[at + 1], adroit_agents::own_login::SUBCOMMAND);
+        assert!(command.ends_with(&["--resume".into(), "c-1".into()]), "{command:?}");
     }
 
     #[test]

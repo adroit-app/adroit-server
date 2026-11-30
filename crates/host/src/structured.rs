@@ -830,16 +830,20 @@ impl Sessions {
         let Some(conversation) = log.conversation() else {
             return Err("the agent has not told its conversation yet".into());
         };
-        let program = self
-            .agents
-            .get(&agent)
-            .map(|program| program.to_string_lossy().into_owned())
-            .unwrap_or_else(|| agent.clone());
-        let command = match agent.as_str() {
-            "claude" => vec![program, "--resume".into(), conversation],
-            "codex" => vec![program, "resume".into(), conversation],
-            "pi" | "opencode" => vec![program, "--session".into(), conversation],
-            _ => return Err(format!("no TUI is known for {agent}")),
+        let kept = log.kept.lock().unwrap().clone();
+        let known = adroit_model::Agent::ALL
+            .into_iter()
+            .find(|known| known.key() == agent);
+        let command = match (&self.delegating, kept, known) {
+            // As the session was started: under its profile, with its
+            // permissions.
+            (Some(delegating), Some(kept), Some(known)) => {
+                let program = self.agents.get(&agent).cloned();
+                delegating
+                    .tui(&kept, known, std::path::Path::new(&dir), &conversation, program)
+                    .await?
+            }
+            _ => self.plain_tui(&agent, conversation)?,
         };
         // The TUI and the driver must not drive the conversation at once.
         let stop = serde_json::json!({ "op": "stop", "id": format!("tui-{id}") });
@@ -850,6 +854,22 @@ impl Sessions {
             .await
             .map_err(|error| format!("the session does not run: {error}"))?;
         Ok((dir, command))
+    }
+
+    /// The command that resumes `conversation` in `agent`'s own TUI, for a
+    /// session delegation keeps no record of.
+    fn plain_tui(&self, agent: &str, conversation: String) -> Result<Vec<String>, String> {
+        let program = self
+            .agents
+            .get(agent)
+            .map(|program| program.to_string_lossy().into_owned())
+            .unwrap_or_else(|| agent.to_string());
+        Ok(match agent {
+            "claude" => vec![program, "--resume".into(), conversation],
+            "codex" => vec![program, "resume".into(), conversation],
+            "pi" | "opencode" => vec![program, "--session".into(), conversation],
+            _ => return Err(format!("no TUI is known for {agent}")),
+        })
     }
 
     async fn start(
