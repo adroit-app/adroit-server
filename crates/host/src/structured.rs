@@ -80,6 +80,8 @@ struct Log {
     told: broadcast::Sender<SessionEvent>,
     /// Where each open stream of the session is sent the answers to requests.
     answers: Mutex<Vec<mpsc::UnboundedSender<SessionReply>>>,
+    /// Set once the session is forgotten, which ends the streams open on it.
+    forgotten: tokio::sync::watch::Sender<bool>,
 }
 
 impl Log {
@@ -96,6 +98,7 @@ impl Log {
             changed,
             told: broadcast::channel(1024).0,
             answers: Mutex::new(Vec::new()),
+            forgotten: tokio::sync::watch::Sender::new(false),
         })
     }
 
@@ -357,10 +360,13 @@ impl Sessions {
                 },
             };
             let log = self.logs.lock().unwrap().get(&id).cloned();
-            if let Some(session) = log.and_then(|log| log.summary())
-                && send_list(&sender, &SessionsReply::Changed { session })
-                    .await
-                    .is_err()
+            let told = match log {
+                Some(log) => log.summary().map(|session| SessionsReply::Changed { session }),
+                // Told of only as it is forgotten.
+                None => Some(SessionsReply::Removed { id }),
+            };
+            if let Some(told) = told
+                && send_list(&sender, &told).await.is_err()
             {
                 return;
             }
@@ -521,6 +527,8 @@ impl Sessions {
             .await;
         self.ended(&log).await;
         self.logs.lock().unwrap().remove(id);
+        log.forgotten.send_replace(true);
+        let _ = self.changed.send(id.to_string());
         self.remember();
         Ok(())
     }
@@ -660,10 +668,15 @@ impl Sessions {
         let log = self.log(&id);
         let (answers, mut answered) = mpsc::unbounded_channel();
         log.answers.lock().unwrap().push(answers);
+        // A stream does not follow the session a start makes of a forgotten
+        // one's id: its client opens one anew.
+        let mut forgotten = log.forgotten.subscribe();
         let mut forwarding: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             let message = tokio::select! {
                 message = receiver.recv() => message,
+                // It is only ever set.
+                _ = forgotten.changed() => break,
                 Some(reply) = answered.recv() => {
                     if send(&sender, &reply).await.is_err() {
                         break;

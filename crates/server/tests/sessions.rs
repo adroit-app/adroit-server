@@ -728,12 +728,57 @@ fn a_session_renamed_keeps_its_name_and_one_forgotten_once_its_driver_ended_is_g
             SessionReply::Done { id: "r4".into() }
         );
         stopped(&link, S1).await;
+        // Another stream open on the session all along.
+        let mut other = link.open(format!("session/{S1}")).unwrap();
+        ask(&other, serde_json::json!({ "op": "subscribe", "from": 1 })).await;
+        while !matches!(reply(&mut other).await, SessionReply::CaughtUp { .. }) {}
         ask(&session, serde_json::json!({ "op": "forget", "id": "r5" })).await;
         assert_eq!(
             answer(&mut session).await,
             SessionReply::Done { id: "r5".into() }
         );
         assert!(listed(&link).await.is_empty());
+        // Those watching the sessions are told it is gone.
+        loop {
+            if let SessionsReply::Removed { id } = reply_list(&mut watching).await {
+                assert_eq!(id, S1);
+                break;
+            }
+        }
+        // The streams open on it end, for their clients to open them anew on
+        // the session a start makes of the id.
+        for stream in [&mut session, &mut other] {
+            let ended = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match stream.recv().await {
+                        Ok(Some(_)) => continue,
+                        _ => return,
+                    }
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "the stream stays open");
+        }
+        let mut again = link.open(format!("session/{S1}")).unwrap();
+        let dir = root.to_string_lossy();
+        ask(
+            &again,
+            serde_json::json!({ "op": "start", "id": "r6", "agent": "codex", "dir": dir }),
+        )
+        .await;
+        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r6".into() });
+        ask(&again, serde_json::json!({ "op": "subscribe", "from": 1 })).await;
+        ask(
+            &again,
+            serde_json::json!({ "op": "prompt", "id": "r7", "text": "anew" }),
+        )
+        .await;
+        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r7".into() });
+        ask(&again, serde_json::json!({ "op": "stop", "id": "r8" })).await;
+        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r8".into() });
+        stopped(&link, S1).await;
+        ask(&again, serde_json::json!({ "op": "forget", "id": "r9" })).await;
+        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r9".into() });
     });
     drop(endpoint);
     // Nor does a work host that starts again list it.
