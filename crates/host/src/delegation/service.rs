@@ -24,7 +24,7 @@ mod trust;
 mod watcher;
 
 pub use serve::envelope;
-pub(crate) use serve::next_message;
+pub(crate) use serve::next_message_but;
 
 type SettingsSource = Arc<dyn Fn() -> std::result::Result<Settings, String> + Send + Sync>;
 

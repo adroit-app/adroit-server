@@ -153,10 +153,47 @@ impl Delegating {
         })
     }
 
-    /// Records that the session `id` ended.
+    /// Records that the session `id` ended, if it was recorded at all.
     pub async fn end(&self, id: SessionId) {
-        if let Err(error) = with_store(&self.root, move |store| store.end(id)).await {
+        let ended = with_store(&self.root, move |store| match store.session(id)? {
+            Some(_) => store.end(id),
+            None => Ok(()),
+        });
+        if let Err(error) = ended.await {
             tracing::warn!(%id, %error, "cannot record a driven session as ended");
+        }
+    }
+
+    /// What delegation holds of the session `id` while it has not ended.
+    pub async fn kept(&self, id: SessionId) -> Option<Kept> {
+        with_store(&self.root, move |store| {
+            let Some(session) = store.session(id)?.filter(|session| !session.ended) else {
+                return Ok(None);
+            };
+            let parent_code = match session.parent {
+                Some(parent) => store.session(parent)?.map(|parent| parent.code),
+                None => None,
+            };
+            Ok(Some(Kept {
+                id,
+                code: session.code,
+                parent: session.parent,
+                parent_code,
+                profile: Some(session.profile.as_str().to_string()),
+            }))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Records the conversation the agent of the session `id` holds, which
+    /// tells its own conversation from its subagents'.
+    pub async fn learn(&self, id: SessionId, conversation: String) {
+        let learned =
+            with_store(&self.root, move |store| store.learn_conversation(id, &conversation));
+        if let Err(error) = learned.await {
+            tracing::warn!(%id, %error, "cannot record a driven session's conversation");
         }
     }
 
@@ -165,10 +202,12 @@ impl Delegating {
         with_store(&self.root, move |store| store.rename(id, &name, false)).await
     }
 
-    /// The oldest message waiting for `id`, as its agent reads it.
+    /// The oldest message waiting for `id` but those `handed` to it already,
+    /// as its agent reads it.
     pub async fn next(
         &self,
         id: SessionId,
+        handed: Vec<MessageId>,
     ) -> crate::delegation::Result<Option<(MessageId, String)>> {
         let requests = self
             .settings()
@@ -176,7 +215,7 @@ impl Delegating {
             .is_ok_and(|settings| settings.delegation.requests);
         with_store(&self.root, move |store| {
             Ok(
-                service::next_message(store, id, requests)?.map(|(message, sender)| {
+                service::next_message_but(store, id, requests, &handed)?.map(|(message, sender)| {
                     (message.id, service::envelope(&message, sender.as_ref()))
                 }),
             )

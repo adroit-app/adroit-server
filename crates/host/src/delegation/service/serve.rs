@@ -385,7 +385,17 @@ pub(crate) fn next_message(
     id: SessionId,
     requests: bool,
 ) -> Result<Option<(Message, Option<Session>)>> {
-    let Some(mut message) = store.next_undelivered(id)? else {
+    next_message_but(store, id, requests, &[])
+}
+
+/// [`next_message`], passing over those `handed` to `id` already.
+pub(crate) fn next_message_but(
+    store: &mut Store,
+    id: SessionId,
+    requests: bool,
+    handed: &[adroit_model::MessageId],
+) -> Result<Option<(Message, Option<Session>)>> {
+    let Some(mut message) = store.next_undelivered_but(id, handed)? else {
         return Ok(None);
     };
     let sender = match &message.sender {

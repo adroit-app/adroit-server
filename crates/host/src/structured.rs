@@ -11,9 +11,9 @@
 //! session was started with is written beside the keeper, so a server that
 //! starts again lists them as they were.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +55,9 @@ const FOLLOW_AGAIN: Duration = Duration::from_millis(500);
 /// How often the messages waiting for driven sessions are looked for.
 const DELIVER_EVERY: Duration = Duration::from_millis(500);
 
+/// The prefix of the id a message is handed to a driver under.
+const MESSAGE: &str = "message-";
+
 struct Log {
     id: String,
     events: Mutex<VecDeque<SessionEvent>>,
@@ -63,6 +66,12 @@ struct Log {
     name: Mutex<Option<String>>,
     /// Its record in delegation, the last its driver was started with.
     kept: Mutex<Option<Kept>>,
+    /// Counts the drivers started for it, so that the follower of one that
+    /// ended does not take the next for its own.
+    generation: AtomicU64,
+    /// The messages handed to its driver that it has not taken yet, or
+    /// refused: none is handed to the same driver again.
+    handed: Mutex<HashSet<adroit_model::MessageId>>,
     /// Its driver runs.
     running: AtomicBool,
     /// Told the session's id whenever how it stands changes.
@@ -81,6 +90,8 @@ impl Log {
             started: Mutex::new(None),
             name: Mutex::new(None),
             kept: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            handed: Mutex::new(HashSet::new()),
             running: AtomicBool::new(false),
             changed,
             told: broadcast::channel(1024).0,
@@ -181,11 +192,12 @@ impl Log {
             .map_or(1, |event| event.seq + 1)
     }
 
-    fn push(&self, event: SessionEvent) {
+    /// Logs `event`; whether it was not logged already.
+    fn push(&self, event: SessionEvent) -> bool {
         let mut events = self.events.lock().unwrap();
         // A driver followed again repeats what was logged already.
         if events.back().is_some_and(|last| last.seq >= event.seq) {
-            return;
+            return false;
         }
         events.push_back(event.clone());
         while events.len() > KEPT_EVENTS {
@@ -206,6 +218,7 @@ impl Log {
         if telling {
             self.tell();
         }
+        true
     }
 
     fn answer(&self, reply: SessionReply) {
@@ -364,21 +377,33 @@ impl Sessions {
             *log.name.lock().unwrap() = recorded.name.clone();
             *log.kept.lock().unwrap() = recorded.delegation.clone();
         }
-        let mut held = std::collections::HashSet::new();
+        let mut held = HashSet::new();
         if let Answer::Children { children } = self.keeper.done(&Request::List).await? {
             for child in children {
                 if let Some(id) = child.id.strip_prefix(CHILD) {
                     held.insert(id.to_string());
                     let log = self.log(id);
+                    // A work host that ended between recording a session and
+                    // writing so beside the keeper left only the record.
+                    let unwritten = log.kept.lock().unwrap().is_none();
+                    if let (true, Some(delegating), Ok(record)) =
+                        (unwritten, &self.delegating, uuid_of(id))
+                        && let Some(kept) = delegating.kept(record).await
+                    {
+                        *log.kept.lock().unwrap() = Some(kept);
+                        self.remember();
+                    }
                     self.follow(id, log);
                 }
             }
         }
-        // A driver the keeper no longer holds ended while no work host ran.
+        // A driver the keeper no longer holds ended while no work host ran,
+        // or never started: each session is written beside the keeper
+        // before it is recorded.
         if let Some(delegating) = &self.delegating {
-            for (id, recorded) in recorded {
-                if let Some(kept) = recorded.delegation.filter(|_| !held.contains(&id)) {
-                    delegating.end(kept.id).await;
+            for id in recorded.keys().filter(|id| !held.contains(*id)) {
+                if let Ok(record) = uuid_of(id) {
+                    delegating.end(record).await;
                 }
             }
         }
@@ -386,21 +411,68 @@ impl Sessions {
     }
 
     /// Ends the delegation record of the session `log` is of, once its
-    /// driver ended for good.
+    /// driver ended for good, and lets go of what was handed to it.
     async fn ended(&self, log: &Log) {
+        log.handed.lock().unwrap().clear();
         let kept = log.kept.lock().unwrap().clone();
         if let (Some(delegating), Some(kept)) = (&self.delegating, kept) {
             delegating.end(kept.id).await;
         }
     }
 
+    /// What the driver of the session `log` is of said of the message
+    /// prompt `id`: taken, so delivered, or refused, so left for its next
+    /// driver.
+    fn answered(self: &Arc<Self>, log: &Log, id: &str, taken: bool) {
+        let Some(message) = id
+            .strip_prefix(MESSAGE)
+            .and_then(|message| message.parse::<adroit_model::MessageId>().ok())
+        else {
+            return;
+        };
+        if !taken {
+            return;
+        }
+        let sessions = self.clone();
+        let session = log.id.clone();
+        tokio::spawn(async move {
+            let Some(delegating) = &sessions.delegating else {
+                return;
+            };
+            match delegating.delivered(message).await {
+                Ok(()) => {
+                    if let Some(log) = sessions.logs.lock().unwrap().get(&session) {
+                        log.handed.lock().unwrap().remove(&message);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%session, %error, "cannot record a message as delivered");
+                }
+            }
+        });
+    }
+
+    /// Records the conversation the driver of the session `log` is of told.
+    fn learned(self: &Arc<Self>, log: &Log, conversation: String) {
+        let Some(kept) = log.kept.lock().unwrap().clone() else {
+            return;
+        };
+        let sessions = self.clone();
+        tokio::spawn(async move {
+            if let Some(delegating) = &sessions.delegating {
+                delegating.learn(kept.id, conversation).await;
+            }
+        });
+    }
+
     /// The id of the driven session delegation knows as `record`, when it is
     /// one.
     pub fn driven(&self, record: adroit_model::SessionId) -> Option<String> {
+        let id = record.to_string();
         let logs = self.logs.lock().unwrap();
-        logs.iter()
-            .find(|(id, log)| id.parse() == Ok(record) && log.kept.lock().unwrap().is_some())
-            .map(|(id, _)| id.clone())
+        logs.get(&id)
+            .filter(|log| log.kept.lock().unwrap().is_some())
+            .map(|_| id)
     }
 
     /// Names the driven session `id` anew, in its log and its record.
@@ -465,29 +537,34 @@ impl Sessions {
         }
     }
 
-    /// Hands the session `id` every message waiting for its record `kept`.
+    /// Hands the session `id` every message waiting for its record `kept`
+    /// that its driver does not hold already, in the order they were sent.
+    /// A message is delivered once the driver says it was taken, and waits
+    /// for the next driver if this one refuses it or ends first.
     async fn hand(&self, delegating: &Delegating, id: &str, kept: &Kept) -> Result<(), String> {
-        while let Some((message, text)) = delegating
-            .next(kept.id)
-            .await
-            .map_err(|error| error.to_string())?
-        {
+        let log = self.log(id);
+        loop {
+            let handed: Vec<_> = log.handed.lock().unwrap().iter().copied().collect();
+            let Some((message, text)) = delegating
+                .next(kept.id, handed)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(());
+            };
+            log.handed.lock().unwrap().insert(message);
             let prompt = SessionRequest::Prompt {
-                // A message handed twice is taken once.
-                id: format!("message-{message}"),
+                // A driver takes a message handed twice once.
+                id: format!("{MESSAGE}{message}"),
                 text,
                 delivery: Some(adroit_protocol::Delivery::FollowUp),
                 images: Vec::new(),
             };
-            self.ask_driver(id, &prompt)
-                .await
-                .map_err(|error| format!("the session does not run: {error}"))?;
-            delegating
-                .delivered(message)
-                .await
-                .map_err(|error| error.to_string())?;
+            if let Err(error) = self.ask_driver(id, &prompt).await {
+                log.handed.lock().unwrap().remove(&message);
+                return Err(format!("the session does not run: {error}"));
+            }
         }
-        Ok(())
     }
 
     /// The session `id`'s log, kept for as long as the server runs.
@@ -506,27 +583,34 @@ impl Sessions {
     fn follow(self: &Arc<Self>, id: &str, log: Arc<Log>) {
         let (keeper, child) = (self.keeper.clone(), format!("{CHILD}{id}"));
         let sessions = self.clone();
+        let generation = log.generation.load(Ordering::SeqCst);
         log.set_running(true);
         tokio::spawn(async move {
             let mut at = 0;
             let mut pending = Vec::new();
             loop {
+                if log.generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
                 if let Ok(attached) = keeper.attach(&child, at).await {
-                    match read_driver(attached, &log, &mut at, &mut pending).await {
-                        Ok(Followed::Ended) => {
+                    let followed =
+                        read_driver(attached, &sessions, &log, &mut at, &mut pending).await;
+                    let ended = matches!(followed, Ok(Followed::Ended | Followed::Gone));
+                    if ended {
+                        // Starts wait meanwhile, so the driver ended is this
+                        // follower's, unless a start took the id up before.
+                        let _turn = sessions.starting.lock().await;
+                        if log.generation.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        if matches!(followed, Ok(Followed::Ended)) {
                             // The log keeps what the driver said; the keeper
                             // need not.
                             let _ = keeper.ask(&Request::Forget { id: child }).await;
-                            sessions.ended(&log).await;
-                            log.set_running(false);
-                            return;
                         }
-                        Ok(Followed::Gone) => {
-                            sessions.ended(&log).await;
-                            log.set_running(false);
-                            return;
-                        }
-                        Ok(Followed::Broken) | Err(_) => {}
+                        sessions.ended(&log).await;
+                        log.set_running(false);
+                        return;
                     }
                 }
                 tokio::time::sleep(FOLLOW_AGAIN).await;
@@ -757,15 +841,33 @@ impl Sessions {
                 program.to_string_lossy().into_owned(),
             ]);
         }
+        // Written beside the keeper before it is recorded, so that a work
+        // host that ends meanwhile leaves no record that nothing accounts for.
+        let before = log
+            .started
+            .lock()
+            .unwrap()
+            .replace((agent.into(), dir.into()));
+        self.remember();
+        let unstarted = |error: std::io::Error| {
+            *log.started.lock().unwrap() = before.clone();
+            self.remember();
+            error
+        };
         let mut env = Vec::new();
-        let recorded = match self.record(&log, agent, dir, asked).await? {
-            Some(launch) => {
+        let recorded = match self.record(&log, agent, dir, asked).await {
+            Ok(Some(launch)) => {
                 args.extend(launch.args);
                 env = launch.env;
+                *log.kept.lock().unwrap() = Some(launch.kept.clone());
+                self.remember();
                 Some(launch.kept)
             }
-            None => None,
+            Ok(None) => None,
+            Err(error) => return Err(unstarted(error)),
         };
+        log.generation.fetch_add(1, Ordering::SeqCst);
+        log.handed.lock().unwrap().clear();
         let spawned = self
             .keeper
             .done(&Request::Spawn {
@@ -780,13 +882,8 @@ impl Sessions {
             if let (Some(delegating), Some(kept)) = (&self.delegating, recorded) {
                 delegating.end(kept.id).await;
             }
-            return Err(error);
+            return Err(unstarted(error));
         }
-        if recorded.is_some() {
-            *log.kept.lock().unwrap() = recorded;
-        }
-        *log.started.lock().unwrap() = Some((agent.into(), dir.into()));
-        self.remember();
         self.follow(id, log);
         Ok(())
     }
@@ -950,13 +1047,18 @@ fn not_served(id: String, what: &str) -> SessionReply {
 
 /// The session `id` names, which a new session's must: the UUID its client
 /// chose, which delegation knows it by.
+/// Only in its one written form, lower case with hyphens: another form of
+/// the same UUID would name another driver in the keeper and the same record.
 fn uuid_of(id: &str) -> std::io::Result<adroit_model::SessionId> {
-    id.parse().map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("a new session's id is a UUID, not {id}"),
-        )
-    })
+    id.parse::<adroit_model::SessionId>()
+        .ok()
+        .filter(|parsed| parsed.to_string() == id)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("a new session's id is a UUID in lower case with hyphens, not {id}"),
+            )
+        })
 }
 
 /// How following a driver ended.
@@ -973,6 +1075,7 @@ enum Followed {
 /// `pending` for the next attach.
 async fn read_driver(
     mut attached: Attached,
+    sessions: &Arc<Sessions>,
     log: &Log,
     at: &mut u64,
     pending: &mut Vec<u8>,
@@ -995,10 +1098,27 @@ async fn read_driver(
         while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = pending.drain(..=end).collect();
             match serde_json::from_slice::<DriverOutput>(&line) {
-                Ok(DriverOutput::Event { event }) => log.push(event),
-                Ok(DriverOutput::Done { id }) => log.answer(SessionReply::Done { id }),
+                Ok(DriverOutput::Event { event }) => {
+                    let told = match &event.kind {
+                        EventKind::Meta {
+                            conversation: Some(conversation),
+                            ..
+                        } => Some(conversation.clone()),
+                        _ => None,
+                    };
+                    if log.push(event)
+                        && let Some(conversation) = told
+                    {
+                        sessions.learned(log, conversation);
+                    }
+                }
+                Ok(DriverOutput::Done { id }) => {
+                    sessions.answered(log, &id, true);
+                    log.answer(SessionReply::Done { id });
+                }
                 Ok(DriverOutput::Failed { id, error }) => {
-                    log.answer(SessionReply::Failed { id, error })
+                    sessions.answered(log, &id, false);
+                    log.answer(SessionReply::Failed { id, error });
                 }
                 Err(_) => {}
             }

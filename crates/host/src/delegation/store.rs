@@ -1008,19 +1008,30 @@ impl Store {
 
     /// The oldest message waiting for `recipient` while it runs.
     pub fn next_undelivered(&self, recipient: SessionId) -> Result<Option<Message>> {
+        self.next_undelivered_but(recipient, &[])
+    }
+
+    /// The oldest message waiting for `recipient` that is none of `handed`,
+    /// the ones handed to it already and not yet taken.
+    pub fn next_undelivered_but(
+        &self,
+        recipient: SessionId,
+        handed: &[MessageId],
+    ) -> Result<Option<Message>> {
         if session(&self.connection, recipient)?.is_none_or(|session| session.ended) {
             return Ok(None);
         }
-        self.connection
-            .query_row(
-                &format!(
-                    "SELECT {MESSAGE_COLUMNS} FROM messages WHERE recipient = ?1 AND delivered = 0 ORDER BY seq LIMIT 1"
-                ),
-                [recipient.to_string()],
-                read_message,
-            )
-            .optional()?
-            .transpose()
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages WHERE recipient = ?1 AND delivered = 0 ORDER BY seq"
+        ))?;
+        let rows = statement.query_map([recipient.to_string()], read_message)?;
+        for row in rows {
+            let message = row??;
+            if !handed.contains(&message.id) {
+                return Ok(Some(message));
+            }
+        }
+        Ok(None)
     }
 
     pub fn delivered(&mut self, id: MessageId) -> Result<()> {
@@ -1568,6 +1579,20 @@ mod tests {
             bodies.push(message.body);
         }
         bodies
+    }
+
+    #[test]
+    fn the_next_message_but_those_handed_already_is_the_oldest_of_the_rest() {
+        let (_dir, mut store) = store();
+        let from = register(&mut store, None, "from");
+        let to = register(&mut store, None, "to");
+        let first = store.send(from, to, "first").unwrap();
+        store.send(from, to, "second").unwrap();
+
+        let next = store.next_undelivered_but(to, &[first]).unwrap().unwrap();
+
+        assert_eq!(next.body, "second");
+        assert_eq!(store.next_undelivered(to).unwrap().unwrap().id, first);
     }
 
     #[test]

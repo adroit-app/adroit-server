@@ -36,6 +36,7 @@ while IFS= read -r l; do
     *'"method":"initialize"'*) echo "{\"id\":\"$id\",\"result\":{}}" ;;
     *'"method":"config/read"'*) echo "{\"id\":\"$id\",\"result\":{\"config\":{}}}" ;;
     *'"method":"thread/'*) echo "{\"id\":\"$id\",\"result\":{\"thread\":{\"id\":\"th\"},\"model\":\"fake\"}}" ;;
+    *'"method":"turn/start"'*REFUSE*) echo "{\"id\":\"$id\",\"error\":{\"message\":\"refused\"}}" ;;
     *'"method":"turn/start"'*)
       turns=$((turns + 1)); t="t$turns"
       echo "{\"id\":\"$id\",\"result\":{\"turn\":{\"id\":\"$t\"}}}"
@@ -163,13 +164,26 @@ impl Mcp {
 
     /// What the tool `name` answers `arguments` with.
     fn call(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
-        let result = self.ask(
-            "tools/call",
-            serde_json::json!({ "name": name, "arguments": arguments }),
-        );
+        let (text, failed) = self.call_from(None, name, arguments);
+        assert!(!failed, "{text}");
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+    }
+
+    /// What the tool `name` answers `arguments` with, called from the agent's
+    /// conversation `thread`, and whether it failed.
+    fn call_from(
+        &mut self,
+        thread: Option<&str>,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> (String, bool) {
+        let mut params = serde_json::json!({ "name": name, "arguments": arguments });
+        if let Some(thread) = thread {
+            params["_meta"] = serde_json::json!({ "threadId": thread });
+        }
+        let result = self.ask("tools/call", params);
         let text = result["content"][0]["text"].as_str().unwrap_or_default();
-        assert_eq!(result["isError"], false, "{text}");
-        serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.into()))
+        (text.to_string(), result["isError"] == true)
     }
 }
 
@@ -476,19 +490,22 @@ fn a_new_session_whose_id_is_no_uuid_is_refused_and_runs_no_agent() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let link = link(root).await;
-        let mut session = link.open("session/s1").unwrap();
         let dir = root.to_string_lossy();
-        ask(
-            &session,
-            serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": dir }),
-        )
-        .await;
-        match reply(&mut session).await {
-            SessionReply::Failed { id, error } => {
-                assert_eq!(id, "r1");
-                assert!(error.contains("UUID"), "{error}");
+        // The same UUID in capitals would be another driver of one record.
+        for named in ["s1".to_string(), S1.to_uppercase()] {
+            let mut session = link.open(format!("session/{named}")).unwrap();
+            ask(
+                &session,
+                serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": dir }),
+            )
+            .await;
+            match reply(&mut session).await {
+                SessionReply::Failed { id, error } => {
+                    assert_eq!(id, "r1");
+                    assert!(error.contains("UUID"), "{named}: {error}");
+                }
+                other => panic!("{named}: {other:?}"),
             }
-            other => panic!("{other:?}"),
         }
         assert!(listed(&link).await.is_empty());
         // What this server does not serve yet is refused as such.
@@ -589,6 +606,59 @@ fn a_driven_session_opens_another_through_adroit_s_server_and_its_message_reache
             .unwrap();
         assert!(delivered.contains("\"turn/start\""), "{delivered}");
         assert!(delivered.contains("[message] from alpha"), "{delivered}");
+
+        // Only alpha's own conversation acts for it, not a subagent's.
+        let sending = |body: &str| serde_json::json!({ "to": code, "body": body });
+        let (refused, failed) = mcp.call_from(Some("subagent"), "send", sending("from a subagent"));
+        assert!(failed && refused.contains("own conversation"), "{refused}");
+        let (sent_back, failed) = mcp.call_from(Some("th"), "send", sending("from alpha itself"));
+        assert!(!failed, "{sent_back}");
+
+        // A message beta's agent refuses waits for beta's next driver, which
+        // takes over its record from the driver before.
+        mcp.call(
+            "send",
+            serde_json::json!({ "to": code, "body": "REFUSE this" }),
+        );
+        sent(root, "REFUSE this").await;
+        let beta_id = beta_listed.id.clone();
+        let mut beta = link.open(format!("session/{beta_id}")).unwrap();
+        ask(&beta, serde_json::json!({ "op": "stop", "id": "b1" })).await;
+        assert_eq!(reply(&mut beta).await, SessionReply::Done { id: "b1".into() });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while self::listed(&link)
+                .await
+                .iter()
+                .any(|session| session.id == beta_id && session.running)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("beta's driver ended");
+        ask(
+            &beta,
+            serde_json::json!({ "op": "start", "id": "b2", "agent": "codex", "dir": dir }),
+        )
+        .await;
+        assert_eq!(reply(&mut beta).await, SessionReply::Done { id: "b2".into() });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while faked(root)
+                .iter()
+                .filter(|faked| faked.sent.contains("REFUSE this"))
+                .count()
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the refused message reached beta's next driver");
+        mcp.call(
+            "send",
+            serde_json::json!({ "to": code, "body": "after the restart" }),
+        );
+        sent(root, "after the restart").await;
     });
     drop(endpoint);
 }
