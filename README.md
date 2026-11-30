@@ -1,7 +1,7 @@
 # Adroit Server
 
-Runs where the agents run — the work host, the terminal host and the agents'
-MCP — and serves Adroit's clients over [Adroit Link](https://github.com/adroit-app/adroit-link).
+Runs where the agents run — the work host, the agents' drivers, the terminal
+host for shells and the agents' MCP — and serves Adroit's clients over [Adroit Link](https://github.com/adroit-app/adroit-link).
 
 ```sh
 # Serve this machine's work to clients, here and paired ones elsewhere.

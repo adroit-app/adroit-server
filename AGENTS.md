@@ -1,7 +1,7 @@
 # Adroit Server
 
-Runs where the agents run — the work host, the terminal host and the agents'
-MCP — and serves Adroit's clients over Adroit Link.
+Runs where the agents run — the work host, the agents' drivers, the terminal
+host for shells and the agents' MCP — and serves Adroit's clients over Adroit Link.
 
 ## How it is built
 
@@ -36,16 +36,17 @@ Run `just ci` before reporting a change as done. CI runs the same recipe.
 | Path | What lives there |
 | --- | --- |
 | `crates/server/` | the `adroit-server` binary: which host, which command to run |
-| `crates/host/` | the work host: the work, the sessions and shells it starts in the terminal host, delegation, its socket, the link endpoint that relays clients to it, and the commands sessions run |
+| `crates/host/` | the work host: the work, the sessions it drives and the shells it starts in the terminal host, delegation, its socket, the link endpoint that relays clients to it, and the commands sessions run |
 | `crates/host/themes/` | the console themes Adroit comes with |
 | `crates/host/terminfo/` | the terminfo entry the console's programs are given |
 | `crates/host/nvim/` | the colorscheme the Neovims a session runs can choose to draw in the theme in force |
-| `crates/host/tests/` | tests that start the terminal host, sessions and shells |
-| `crates/agents/` | each agent's adapter: how Claude Code, Codex, Pi and OpenCode are started, asked and read back |
-| `crates/agents/plugin/` | the Claude Code plugin every session the server starts loads |
-| `crates/agents/opencode/` | the plugin the OpenCode sessions the server starts load |
-| `crates/agents/rules/` | the rules, as data, that read each agent's screen |
-| `crates/term/` | the terminal host's client and server: felis sessions, their screens and keys |
+| `crates/host/tests/` | tests that start the terminal host and shells |
+| `crates/agents/` | each agent's adapter: how Claude Code, Codex, Pi and OpenCode are started in their profiles' logins, resumed in their TUIs, and asked things beside their sessions |
+| `crates/agents/pi/` | the extension, and its login helper, the Pi sessions the server drives load |
+| `crates/agents/plugin/skills/` | the skill the Pi sessions the server drives load |
+| `crates/term/` | the terminal host's client and server: felis terminals, their screens and keys |
+| `crates/drivers/` | each agent's driver: its own protocol turned into session events, and session requests into what it takes |
+| `crates/keeper/` | the keeper that holds the drivers apart from the server, and its client |
 | `crates/vcs/` | what the server reads of and makes in git and jj repositories, and the repositories ghq keeps |
 | `crates/sys/` | the Unix calls on files, processes and sockets the server makes, and what stands in for them on Windows |
 | `assets/fonts/` | JetBrainsMono Nerd Font Mono, which the terminal host draws pictures of screens in, with its licences |
@@ -80,6 +81,8 @@ Scoped Commits:
 | `server` | `crates/server/` |
 | `host` | `crates/host/` |
 | `agents` | `crates/agents/` |
+| `drivers` | `crates/drivers/` |
+| `keeper` | `crates/keeper/` |
 | `term` | `crates/term/` |
 | `vcs` | `crates/vcs/` |
 | `sys` | `crates/sys/` |

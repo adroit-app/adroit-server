@@ -8,9 +8,9 @@ built on it are recorded as ADRs.
 
 The part of Adroit that runs where the agents run. It keeps the work: the
 sessions, the places they run in, delegation between them, drafts, messages
-and task trees, and the terminal host the sessions and shells live in. Adroit's
-clients — Desktop, the CLI, and later iOS and the Web — reach it over Adroit
-Link, on this machine or from another.
+and task trees, the drivers the sessions run through, and the terminal host
+the shells live in. Adroit's clients — Desktop, the CLI, and later iOS and the
+Web — reach it over Adroit Link, on this machine or from another.
 
 ## Who it is for
 
