@@ -477,12 +477,7 @@ impl Sessions {
 
     /// Names the driven session `id` anew, in its log and its record, as
     /// `given` by a person or as its agent asks.
-    pub async fn rename(
-        &self,
-        id: &str,
-        name: &str,
-        given: bool,
-    ) -> crate::delegation::Result<()> {
+    pub async fn rename(&self, id: &str, name: &str, given: bool) -> crate::delegation::Result<()> {
         let log = self.log(id);
         let kept = log.kept.lock().unwrap().clone();
         if let (Some(delegating), Some(kept)) = (&self.delegating, kept) {
@@ -726,8 +721,8 @@ impl Sessions {
                         Ok(profile) => profile,
                         Err(error) => {
                             let error = format!("the profile is no profile id: {error}");
-                            let _ = send(&sender, &SessionReply::Failed { id: request, error })
-                                .await;
+                            let _ =
+                                send(&sender, &SessionReply::Failed { id: request, error }).await;
                             continue;
                         }
                     };
@@ -1066,7 +1061,52 @@ pub async fn start(root: PathBuf) -> Option<Arc<Sessions>> {
         program: program.clone(),
         environment: crate::environment::current(),
     };
-    Some(Sessions::new(keeper, program, agents, Some(delegating)))
+    let sessions = Sessions::new(keeper, program, agents, Some(delegating));
+    known(&sessions);
+    Some(sessions)
+}
+
+/// The sessions each work host drives, by the delegation root they are
+/// recorded at, which tells one environment's from another's.
+static KNOWN: std::sync::LazyLock<Mutex<HashMap<PathBuf, std::sync::Weak<Sessions>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Lets [`running_dirs`] find `sessions`, for as long as they are driven.
+fn known(sessions: &Arc<Sessions>) {
+    if let Some(delegating) = &sessions.delegating {
+        let mut known = KNOWN.lock().unwrap();
+        known.retain(|_, sessions| sessions.strong_count() > 0);
+        known.insert(delegating.root.clone(), Arc::downgrade(sessions));
+    }
+}
+
+/// The folders the sessions recorded at the delegation root `root` run in
+/// while their drivers run, for the work tree to list the worktrees they
+/// lie in as it lists one a session in a terminal runs in.
+pub fn running_dirs(root: &std::path::Path) -> Vec<PathBuf> {
+    let Some(sessions) = KNOWN
+        .lock()
+        .unwrap()
+        .get(root)
+        .and_then(std::sync::Weak::upgrade)
+    else {
+        return Vec::new();
+    };
+    let logs: Vec<Arc<Log>> = sessions.logs.lock().unwrap().values().cloned().collect();
+    let mut dirs: Vec<PathBuf> = logs
+        .iter()
+        .filter(|log| log.running.load(Ordering::Relaxed))
+        .filter_map(|log| {
+            log.started
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, dir)| PathBuf::from(dir))
+        })
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 /// Serves `sessions` on their socket for as long as the future is polled.
@@ -1266,4 +1306,36 @@ async fn send_list(sender: &Outgoing, reply: &SessionsReply) -> Result<(), Gone>
         .send(serde_json::to_vec(reply).expect("a reply serializes"))
         .await
         .map_err(|_| Gone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folders_driven_sessions_run_in_are_known_by_their_delegation_root_while_they_run() {
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path().join("delegation");
+        let delegating = Delegating {
+            root: root.clone(),
+            program: "/bin/adroit".into(),
+            environment: None,
+        };
+        let sessions = Sessions::new(
+            Client::new(state.path().join("keeper.sock")),
+            "/bin/adroit".into(),
+            HashMap::new(),
+            Some(delegating),
+        );
+        known(&sessions);
+        let (running, ended) = (sessions.log("a"), sessions.log("b"));
+        *running.started.lock().unwrap() = Some(("codex".into(), "/work/api-feature".into()));
+        *ended.started.lock().unwrap() = Some(("codex".into(), "/work/web".into()));
+        running.set_running(true);
+
+        assert_eq!(running_dirs(&root), [PathBuf::from("/work/api-feature")]);
+        assert!(running_dirs(&state.path().join("elsewhere")).is_empty());
+        drop(sessions);
+        assert!(running_dirs(&root).is_empty());
+    }
 }

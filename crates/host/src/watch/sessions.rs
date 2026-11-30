@@ -54,11 +54,27 @@ pub(super) async fn watch(mut watched: Watched) {
                 if let Err(error) = crate::outside::follow(&sessions).await {
                     tracing::warn!(%error, "cannot keep how the sessions stand");
                 }
-                let kept = kept_workspaces();
-                let found = inspect(&sessions, &terminals, &kept, &mut cache).await;
+                let mut kept = kept_workspaces();
+                let driven = crate::structured::running_dirs(&crate::delegation::app::root());
+                let mut asked: Vec<PathBuf> = kept.iter().chain(&driven).cloned().collect();
+                let found = inspect(&sessions, &terminals, &asked, &mut cache).await;
+                let (repos, worktrees_driven) = driven_rows(&driven, &found);
+                // The repositories of the worktrees found are asked of too.
+                asked.extend(repos.iter().cloned());
+                let found = inspect(&sessions, &terminals, &asked, &mut cache).await;
+                kept.extend(repos);
                 let scratch = crate::paths::scratch();
                 let tree = |listed: &[Worktree]| {
-                    build(&sessions, &terminals, &found, listed, &kept, Some(&scratch))
+                    let listed: Vec<Worktree> =
+                        listed.iter().chain(&worktrees_driven).cloned().collect();
+                    build(
+                        &sessions,
+                        &terminals,
+                        &found,
+                        &listed,
+                        &kept,
+                        Some(&scratch),
+                    )
                 };
                 let started = ran.started(&tree(&[]), &sessions, &terminals);
                 if !started.is_empty()
@@ -176,6 +192,27 @@ fn kept_workspaces() -> Vec<PathBuf> {
             Vec::new()
         }
     }
+}
+
+/// What the work tree lists for the folders `driven` sessions run in, as
+/// git `found` them: the workspace of each, to keep, and the worktree each
+/// lies in when that is not its repository's main checkout, to list, as one
+/// a session in a terminal runs in is.
+fn driven_rows(
+    driven: &[PathBuf],
+    found: &HashMap<PathBuf, Option<Worktree>>,
+) -> (Vec<PathBuf>, Vec<Worktree>) {
+    let (mut kept, mut listed) = (Vec::new(), Vec::new());
+    for dir in driven {
+        match found.get(dir).cloned().flatten() {
+            Some(worktree) if !worktree.is_main() => {
+                kept.push(worktree.repo.clone());
+                listed.push(worktree);
+            }
+            _ => kept.push(dir.clone()),
+        }
+    }
+    (kept, listed)
 }
 
 /// The sessions and terminals already seen running, by their ids.
@@ -555,6 +592,42 @@ mod tests {
             ran.started(&t, &sessions, &[]),
             [PathBuf::from("/api")],
             "one that ended and runs again starts anew"
+        );
+    }
+
+    #[test]
+    fn the_worktree_a_driven_session_runs_in_is_listed_under_its_repository() {
+        let worktree = Worktree {
+            path: "/api-feature".into(),
+            repo: "/api".into(),
+            branch: Some("feature".into()),
+        };
+        let main = Worktree {
+            path: "/api".into(),
+            repo: "/api".into(),
+            branch: Some("main".into()),
+        };
+        let found = HashMap::from([
+            (PathBuf::from("/api-feature"), Some(worktree.clone())),
+            (PathBuf::from("/api"), Some(main)),
+            (PathBuf::from("/notes"), None),
+        ]);
+        let (kept, listed) = driven_rows(&["/api-feature".into(), "/notes".into()], &found);
+        let t = build(&[], &[], &found, &listed, &kept, None);
+        let api = t
+            .workspaces
+            .iter()
+            .find(|ws| ws.root == std::path::Path::new("/api"))
+            .unwrap();
+        assert!(
+            api.worktrees.iter().any(|node| node.worktree == worktree),
+            "{t:?}"
+        );
+        assert!(
+            t.workspaces
+                .iter()
+                .any(|ws| ws.root == std::path::Path::new("/notes")),
+            "{t:?}"
         );
     }
 
