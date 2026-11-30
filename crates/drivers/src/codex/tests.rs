@@ -366,3 +366,56 @@ fn a_session_resuming_a_thread_resumes_it_instead_of_starting_one() {
         matches!(&events(&resumed)[0], EventKind::Meta { conversation: Some(c), .. } if c == "th-old")
     );
 }
+
+#[test]
+fn a_session_given_instructions_starts_its_thread_with_them_after_those_codex_is_configured_with() {
+    let (codex, first) = Codex::new("/work", None);
+    let mut codex = codex.instructed(Some("Adroit's".into()));
+    let step = codex.message(json!({ "id": first.to_agent[0]["id"], "result": {} }));
+    assert_eq!(step.to_agent[0], json!({ "method": "initialized" }));
+    assert_eq!(step.to_agent[1]["method"], "config/read");
+    assert_eq!(step.to_agent[1]["params"]["cwd"], "/work");
+    let step = codex.message(json!({
+        "id": step.to_agent[1]["id"],
+        "result": { "config": { "developer_instructions": "the user's" } },
+    }));
+    assert_eq!(step.to_agent[0]["method"], "thread/start");
+    assert_eq!(
+        step.to_agent[0]["params"]["developerInstructions"],
+        "the user's\n\nAdroit's"
+    );
+}
+
+#[test]
+fn instructions_stand_alone_when_codex_is_configured_with_none_or_its_configuration_cannot_be_read()
+{
+    for read in [
+        json!({ "result": { "config": {} } }),
+        json!({ "error": { "message": "no" } }),
+    ] {
+        let (codex, first) = Codex::resuming("/work", None, Some("th-old".into()));
+        let mut codex = codex.instructed(Some("Adroit's".into()));
+        let step = codex.message(json!({ "id": first.to_agent[0]["id"], "result": {} }));
+        let mut answer = read.clone();
+        answer["id"] = step.to_agent[1]["id"].clone();
+        let step = codex.message(answer);
+        assert_eq!(step.to_agent[0]["method"], "thread/resume");
+        assert_eq!(
+            step.to_agent[0]["params"]["developerInstructions"],
+            "Adroit's"
+        );
+    }
+}
+
+#[test]
+fn a_session_given_no_instructions_starts_its_thread_without_reading_codex_s_configuration() {
+    let (codex, first) = Codex::new("/work", None);
+    let mut codex = codex.instructed(None);
+    let step = codex.message(json!({ "id": first.to_agent[0]["id"], "result": {} }));
+    assert_eq!(step.to_agent[1]["method"], "thread/start");
+    assert!(
+        step.to_agent[1]["params"]
+            .get("developerInstructions")
+            .is_none()
+    );
+}

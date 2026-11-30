@@ -1,5 +1,12 @@
-//! `adroit-server driver <codex|pi|claude|opencode> --dir <dir> [--model <model>] [--program <agent>] [--first <n>] [--resume <conversation>]`:
+//! `adroit-server driver <codex|pi|claude|opencode> --dir <dir> [--model <model>] [--program <agent>] [--first <n>] [--resume <conversation>] [--permission-mode <mode>] [--arg <arg>]... [--mcp <adroit>] [--instructions <text>]`:
 //! one session's driver, as the keeper runs it.
+//!
+//! `--arg` hands its value to the agent after the driver's own arguments,
+//! once for each; `--mcp` names the adroit whose `mcp` serves Adroit's MCP
+//! server to Claude Code; `--instructions` is what Codex's thread is told
+//! after the developer instructions Codex is configured with.
+
+use adroit_drivers::run::{ClaudeSession, Given, Session};
 
 pub fn run(args: &[String]) -> i32 {
     let Some((agent, rest)) = args.split_first() else {
@@ -11,6 +18,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut first = 1;
     let mut permission_mode = None;
     let mut resume = None;
+    let mut given = Given::default();
     let mut program = std::path::PathBuf::from(agent.as_str());
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
@@ -20,6 +28,9 @@ pub fn run(args: &[String]) -> i32 {
             ("--program", Some(value)) => program = value.into(),
             ("--permission-mode", Some(value)) => permission_mode = Some(value.clone()),
             ("--resume", Some(value)) => resume = Some(value.clone()),
+            ("--arg", Some(value)) => given.args.push(value.clone()),
+            ("--mcp", Some(value)) => given.mcp = Some(value.into()),
+            ("--instructions", Some(value)) => given.instructions = Some(value.clone()),
             ("--first", Some(value)) => match value.parse() {
                 Ok(value) => first = value,
                 Err(_) => {
@@ -50,34 +61,32 @@ pub fn run(args: &[String]) -> i32 {
     };
     let driven = runtime.block_on(async {
         let (requests, out) = (tokio::io::stdin(), tokio::io::stdout());
+        if agent == "claude" {
+            let approver = std::env::current_exe()?;
+            let session = ClaudeSession {
+                program,
+                dir,
+                model,
+                permission_mode,
+                resume,
+                first,
+                approver,
+                given,
+            };
+            return adroit_drivers::run::claude(session, requests, out).await;
+        }
+        let session = Session {
+            program,
+            dir,
+            model,
+            resume,
+            first,
+            given,
+        };
         match agent.as_str() {
-            "pi" => {
-                adroit_drivers::run::pi(program, dir, model, resume, first, requests, out).await
-            }
-            "opencode" => {
-                adroit_drivers::run::opencode(program, dir, model, resume, first, requests, out)
-                    .await
-            }
-            "claude" => {
-                let approver = std::env::current_exe()?;
-                adroit_drivers::run::claude(
-                    adroit_drivers::run::ClaudeSession {
-                        program,
-                        dir,
-                        model,
-                        permission_mode,
-                        resume,
-                        first,
-                        approver,
-                    },
-                    requests,
-                    out,
-                )
-                .await
-            }
-            _ => {
-                adroit_drivers::run::codex(program, dir, model, resume, first, requests, out).await
-            }
+            "pi" => adroit_drivers::run::pi(session, requests, out).await,
+            "opencode" => adroit_drivers::run::opencode(session, requests, out).await,
+            _ => adroit_drivers::run::codex(session, requests, out).await,
         }
     });
     match driven {

@@ -22,6 +22,7 @@ pub const AGENT: &str = "codex";
 #[derive(Debug)]
 enum Call {
     Initialize,
+    ConfigRead,
     ThreadStart,
     Turn { request: String },
     Steer { request: String },
@@ -35,6 +36,9 @@ pub struct Codex {
     model: Option<String>,
     /// The thread a start goes on with, instead of starting one.
     resume: Option<String>,
+    /// What the thread is told after the developer instructions Codex is
+    /// configured with.
+    instructions: Option<String>,
     thread: Option<String>,
     turn: Option<String>,
     next: u64,
@@ -70,6 +74,7 @@ impl Codex {
             dir: dir.into(),
             model,
             resume,
+            instructions: None,
             thread: None,
             turn: None,
             next: 0,
@@ -92,6 +97,38 @@ impl Codex {
         );
         step.to_agent.push(initialize);
         (codex, step)
+    }
+
+    /// The session, its thread told `instructions` besides the developer
+    /// instructions Codex is configured with.
+    pub fn instructed(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
+        self
+    }
+
+    /// Starts or resumes the thread, told `configured`, the developer
+    /// instructions Codex's configuration holds, before this session's own.
+    fn start_thread(&mut self, step: &mut Step, configured: Option<&str>) {
+        let mut params = json!({ "cwd": self.dir });
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        // Given in the request, they would stand in for the configured ones.
+        if let Some(own) = &self.instructions {
+            params["developerInstructions"] = json!(match configured {
+                Some(configured) if !configured.trim().is_empty() =>
+                    format!("{configured}\n\n{own}"),
+                _ => own.clone(),
+            });
+        }
+        let call = match self.resume.clone() {
+            Some(thread) => {
+                params["threadId"] = json!(thread);
+                self.call(Call::ThreadStart, "thread/resume", params)
+            }
+            None => self.call(Call::ThreadStart, "thread/start", params),
+        };
+        step.to_agent.push(call);
     }
 
     fn call(&mut self, call: Call, method: &str, params: Value) -> Value {
@@ -250,18 +287,18 @@ impl Codex {
         match call {
             Call::Initialize => {
                 step.to_agent.push(json!({ "method": "initialized" }));
-                let mut params = json!({ "cwd": self.dir });
-                if let Some(model) = &self.model {
-                    params["model"] = json!(model);
+                if self.instructions.is_some() {
+                    let params = json!({ "cwd": self.dir, "includeLayers": false });
+                    let call = self.call(Call::ConfigRead, "config/read", params);
+                    step.to_agent.push(call);
+                } else {
+                    self.start_thread(step, None);
                 }
-                let call = match self.resume.clone() {
-                    Some(thread) => {
-                        params["threadId"] = json!(thread);
-                        self.call(Call::ThreadStart, "thread/resume", params)
-                    }
-                    None => self.call(Call::ThreadStart, "thread/start", params),
-                };
-                step.to_agent.push(call);
+            }
+            Call::ConfigRead => {
+                let configured = result["config"]["developer_instructions"].as_str();
+                let configured = configured.map(str::to_string);
+                self.start_thread(step, configured.as_deref());
             }
             Call::ThreadStart => {
                 if let Some(error) = error {

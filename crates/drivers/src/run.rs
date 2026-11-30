@@ -1,7 +1,7 @@
 //! A driver as a process: the agent started as its child, the session's
 //! requests read from stdin, and its events written to stdout, numbered.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,34 +40,72 @@ impl Numbering {
     }
 }
 
+/// What the work host gives a session's agent beyond the session itself: the
+/// arguments that give it Adroit's MCP server and instructions, in the words
+/// its own adapter has for them.
+#[derive(Clone, Debug, Default)]
+pub struct Given {
+    /// Handed to the agent after the driver's own arguments.
+    pub args: Vec<String>,
+    /// The adroit whose `mcp` serves Adroit's MCP server, for Claude Code,
+    /// whose MCP configuration the driver writes itself.
+    pub mcp: Option<PathBuf>,
+    /// What Codex's thread is told after the developer instructions Codex is
+    /// configured with.
+    pub instructions: Option<String>,
+}
+
+/// One session's agent, as a driver starts it.
+pub struct Session {
+    /// The agent's own program.
+    pub program: PathBuf,
+    pub dir: PathBuf,
+    pub model: Option<String>,
+    /// The agent's conversation to go on with.
+    pub resume: Option<String>,
+    /// The number the session's log goes on from.
+    pub first: u64,
+    pub given: Given,
+}
+
 /// Drives Codex's app server, started as `program app-server` in `dir`, with
 /// the session's requests read from `requests` and what happens written to
 /// `out`, its events numbered from `first`.
 pub async fn codex(
-    program: PathBuf,
-    dir: PathBuf,
-    model: Option<String>,
-    resume: Option<String>,
-    first: u64,
+    session: Session,
     requests: impl tokio::io::AsyncRead + Unpin,
     out: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
+    let Session {
+        program,
+        dir,
+        model,
+        resume,
+        first,
+        given,
+    } = session;
     let mut command = tokio::process::Command::new(&program);
-    command.arg("app-server");
+    // Codex takes its root options after a subcommand too.
+    command.arg("app-server").args(&given.args);
     let (codex, step) = Codex::resuming(dir.to_string_lossy(), model, resume);
+    let codex = codex.instructed(given.instructions);
     drive(command, dir, codex, step, first, requests, out).await
 }
 
 /// Drives Pi's RPC mode, started as `program --mode rpc` in `dir`.
 pub async fn pi(
-    program: PathBuf,
-    dir: PathBuf,
-    model: Option<String>,
-    resume: Option<String>,
-    first: u64,
+    session: Session,
     requests: impl tokio::io::AsyncRead + Unpin,
     out: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
+    let Session {
+        program,
+        dir,
+        model,
+        resume,
+        first,
+        given,
+    } = session;
     let mut command = tokio::process::Command::new(&program);
     command.args(["--mode", "rpc"]);
     if let Some(model) = model {
@@ -76,6 +114,7 @@ pub async fn pi(
     if let Some(session) = resume {
         command.arg("--session").arg(session);
     }
+    command.args(&given.args);
     let (pi, step) = Pi::new();
     drive(command, dir, pi, step, first, requests, out).await
 }
@@ -193,6 +232,36 @@ pub struct ClaudeSession {
     /// The program whose `approvals <socket>` serves the permission prompt
     /// tool.
     pub approver: PathBuf,
+    pub given: Given,
+}
+
+/// The variables Adroit's MCP server finds the session's credential in,
+/// handed on from the driver's own environment.
+const DELEGATION_ENV: [&str; 2] = ["ADROIT_DELEGATION_TOKEN", "ADROIT_DELEGATION_ROOT"];
+
+/// Claude Code's MCP configuration: the approvals server `approver` runs on
+/// `socket`, and Adroit's own server when `mcp` names the adroit to run it.
+fn claude_mcp(approver: &Path, socket: &Path, mcp: Option<&Path>) -> Value {
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        crate::approvals::SERVER.into(),
+        serde_json::json!({ "command": approver, "args": ["approvals", socket] }),
+    );
+    if let Some(program) = mcp {
+        // Named in the configuration, the credential would be written to a
+        // file; Claude Code puts the variables in from its environment.
+        let env: serde_json::Map<String, Value> = DELEGATION_ENV
+            .iter()
+            .map(|name| (name.to_string(), Value::String(format!("${{{name}}}"))))
+            .collect();
+        servers.insert(
+            "adroit".into(),
+            serde_json::json!({
+                "type": "stdio", "command": program, "args": ["mcp"], "env": env,
+            }),
+        );
+    }
+    serde_json::json!({ "mcpServers": servers })
 }
 
 /// Drives Claude Code headless: `program -p` with stream-json, in `dir`,
@@ -213,6 +282,7 @@ pub async fn claude(
         resume,
         first,
         approver,
+        given,
     } = session;
     use std::collections::HashMap;
     use tokio::net::UnixListener;
@@ -227,11 +297,7 @@ pub async fn claude(
     let config = private.path().join("mcp.json");
     std::fs::write(
         &config,
-        serde_json::json!({ "mcpServers": { "adroit": {
-            "command": approver,
-            "args": ["approvals", socket],
-        } } })
-        .to_string(),
+        claude_mcp(&approver, &socket, given.mcp.as_deref()).to_string(),
     )?;
 
     let mut driver = crate::claude::Claude::resuming(resume);
@@ -315,6 +381,7 @@ pub async fn claude(
                             permission_mode.as_deref(),
                             driver.session.as_deref(),
                             &config,
+                            &given.args,
                         )?);
                     }
                     if let Some(agent) = agent.as_mut() {
@@ -352,6 +419,7 @@ impl Agent {
         permission_mode: Option<&str>,
         session: Option<&str>,
         config: &std::path::Path,
+        given: &[String],
     ) -> std::io::Result<Self> {
         let mut command = tokio::process::Command::new(program);
         command
@@ -375,6 +443,7 @@ impl Agent {
         if let Some(session) = session {
             command.arg("--resume").arg(session);
         }
+        command.args(given);
         let mut child = command
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -394,16 +463,20 @@ impl Agent {
 /// its choosing, with a password of this driver's own, so that no one else on
 /// the machine reaches it.
 pub async fn opencode(
-    program: PathBuf,
-    dir: PathBuf,
-    model: Option<String>,
-    resume: Option<String>,
-    first: u64,
+    session: Session,
     requests: impl tokio::io::AsyncRead + Unpin,
     mut out: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
     use base64::Engine as _;
 
+    let Session {
+        program,
+        dir,
+        model,
+        resume,
+        first,
+        given,
+    } = session;
     let password = {
         let mut bytes = [0u8; 24];
         std::fs::File::open("/dev/urandom")
@@ -415,6 +488,7 @@ pub async fn opencode(
     };
     let mut agent = tokio::process::Command::new(&program)
         .args(["serve", "--port", "0", "--hostname", "127.0.0.1"])
+        .args(&given.args)
         .env("OPENCODE_SERVER_PASSWORD", &password)
         .current_dir(&dir)
         .stdin(Stdio::null())

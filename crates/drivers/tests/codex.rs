@@ -22,6 +22,59 @@ echo '{"method":"turn/completed","params":{"turn":{"id":"t1","status":"completed
 exec sleep 30
 "#;
 
+fn session(
+    program: &std::path::Path,
+    dir: &std::path::Path,
+    given: adroit_drivers::run::Given,
+) -> adroit_drivers::run::Session {
+    adroit_drivers::run::Session {
+        program: program.to_path_buf(),
+        dir: dir.to_path_buf(),
+        model: None,
+        resume: None,
+        first: 1,
+        given,
+    }
+}
+
+#[tokio::test]
+async fn the_arguments_given_follow_the_app_server_subcommand() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("codex");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" > args.tmp && mv args.tmp args\nexec sleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_requests, driver_in) = tokio::io::duplex(1 << 16);
+    let (driver_out, _out) = tokio::io::duplex(1 << 16);
+    let given = adroit_drivers::run::Given {
+        args: vec!["-c".into(), "mcp_servers.adroit.enabled=true".into()],
+        ..Default::default()
+    };
+    let driving = tokio::spawn(adroit_drivers::run::codex(
+        session(&program, dir.path(), given),
+        driver_in,
+        driver_out,
+    ));
+    let args = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(args) = std::fs::read_to_string(dir.path().join("args")) {
+                return args;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("codex started");
+    assert_eq!(
+        args.trim_end(),
+        "app-server -c mcp_servers.adroit.enabled=true"
+    );
+    driving.abort();
+}
+
 #[tokio::test]
 async fn a_prompt_runs_a_turn_whose_events_come_out_one_per_line() {
     let dir = tempfile::tempdir().unwrap();
@@ -31,11 +84,7 @@ async fn a_prompt_runs_a_turn_whose_events_come_out_one_per_line() {
     let (mut requests, driver_in) = tokio::io::duplex(1 << 16);
     let (driver_out, out) = tokio::io::duplex(1 << 16);
     let driving = tokio::spawn(adroit_drivers::run::codex(
-        program,
-        dir.path().to_path_buf(),
-        None,
-        None,
-        1,
+        session(&program, dir.path(), Default::default()),
         driver_in,
         driver_out,
     ));

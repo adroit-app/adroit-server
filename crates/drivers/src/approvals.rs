@@ -8,8 +8,13 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+/// The server's name in Claude Code's MCP configuration: not `adroit`, which
+/// names Adroit's own server, the one a delegated session reaches other
+/// sessions through.
+pub const SERVER: &str = "adroit-approvals";
+
 /// The tool's full name, as `--permission-prompt-tool` takes it.
-pub const TOOL: &str = "mcp__adroit__approve";
+pub const TOOL: &str = "mcp__adroit-approvals__approve";
 
 /// Serves the tool on `input` and `output` until `input` ends, asking the
 /// driver at `socket` for each answer.
@@ -31,7 +36,7 @@ pub async fn serve(
             Some("initialize") => Ok(json!({
                 "protocolVersion": request["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "adroit", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": SERVER, "version": env!("CARGO_PKG_VERSION") },
             })),
             Some("tools/list") => Ok(json!({ "tools": [{
                 "name": "approve",

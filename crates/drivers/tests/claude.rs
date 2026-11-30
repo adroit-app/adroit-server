@@ -39,6 +39,7 @@ async fn a_prompt_starts_claude_code_headless_and_its_turn_comes_out() {
             resume: None,
             first: 1,
             approver: "/bin/true".into(),
+            given: Default::default(),
         },
         driver_in,
         driver_out,
@@ -70,7 +71,7 @@ async fn a_prompt_starts_claude_code_headless_and_its_turn_comes_out() {
         "-p",
         "--input-format stream-json",
         "--output-format stream-json",
-        "--permission-prompt-tool mcp__adroit__approve",
+        "--permission-prompt-tool mcp__adroit-approvals__approve",
         "--model opus",
         "--permission-mode default",
     ] {
@@ -81,6 +82,80 @@ async fn a_prompt_starts_claude_code_headless_and_its_turn_comes_out() {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("prompt")).unwrap()).unwrap();
     assert_eq!(prompt["type"], "user");
     assert_eq!(prompt["message"]["content"][0]["text"], "hello");
+    requests
+        .write_all(b"{\"op\":\"stop\",\"id\":\"r2\"}\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), driving)
+        .await
+        .expect("the driver ends when stopped")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn claude_code_given_adroit_s_server_is_configured_with_it_beside_the_approvals_server_and_takes_the_arguments_given()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("claude");
+    std::fs::write(&program, CLAUDE).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (mut requests, driver_in) = tokio::io::duplex(1 << 16);
+    let (driver_out, out) = tokio::io::duplex(1 << 16);
+    let driving = tokio::spawn(adroit_drivers::run::claude(
+        adroit_drivers::run::ClaudeSession {
+            program,
+            dir: dir.path().to_path_buf(),
+            model: None,
+            permission_mode: None,
+            resume: None,
+            first: 1,
+            approver: "/bin/approver".into(),
+            given: adroit_drivers::run::Given {
+                args: vec!["--append-system-prompt".into(), "told".into()],
+                mcp: Some("/bin/adroit".into()),
+                instructions: None,
+            },
+        },
+        driver_in,
+        driver_out,
+    ));
+    requests
+        .write_all(b"{\"op\":\"prompt\",\"id\":\"r1\",\"text\":\"hello\"}\n")
+        .await
+        .unwrap();
+    // Read until the turn ends, by when Claude Code wrote how it was started.
+    let mut lines = BufReader::new(out).lines();
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("in time")
+            .unwrap()
+            .expect("a line");
+        if line.contains("turn_ended") {
+            break;
+        }
+    }
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    assert!(
+        args.trim_end().ends_with("--append-system-prompt told"),
+        "{args}"
+    );
+    let config = args
+        .split_whitespace()
+        .skip_while(|arg| *arg != "--mcp-config")
+        .nth(1)
+        .expect("an MCP configuration");
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config).unwrap()).unwrap();
+    let servers = &config["mcpServers"];
+    assert_eq!(servers["adroit"]["command"], "/bin/adroit");
+    assert_eq!(servers["adroit"]["args"], json!(["mcp"]));
+    assert_eq!(
+        servers["adroit"]["env"]["ADROIT_DELEGATION_TOKEN"],
+        "${ADROIT_DELEGATION_TOKEN}"
+    );
+    assert_eq!(servers["adroit-approvals"]["command"], "/bin/approver");
     requests
         .write_all(b"{\"op\":\"stop\",\"id\":\"r2\"}\n")
         .await
