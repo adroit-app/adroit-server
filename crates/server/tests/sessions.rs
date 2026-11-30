@@ -688,7 +688,10 @@ fn a_session_renamed_keeps_its_name_and_one_forgotten_once_its_driver_ended_is_g
             serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": dir }),
         )
         .await;
-        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r1".into() });
+        assert_eq!(
+            answer(&mut session).await,
+            SessionReply::Done { id: "r1".into() }
+        );
         let mut watching = link.open("sessions").unwrap();
         let _first = reply_list(&mut watching).await;
         ask(
@@ -696,7 +699,10 @@ fn a_session_renamed_keeps_its_name_and_one_forgotten_once_its_driver_ended_is_g
             serde_json::json!({ "op": "rename", "id": "r2", "name": "the fix" }),
         )
         .await;
-        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r2".into() });
+        assert_eq!(
+            answer(&mut session).await,
+            SessionReply::Done { id: "r2".into() }
+        );
         // The change is told on the sessions stream.
         loop {
             if let SessionsReply::Changed { session } = reply_list(&mut watching).await
@@ -717,10 +723,16 @@ fn a_session_renamed_keeps_its_name_and_one_forgotten_once_its_driver_ended_is_g
             matches!(answer(&mut session).await, SessionReply::Failed { id, .. } if id == "r3")
         );
         ask(&session, serde_json::json!({ "op": "stop", "id": "r4" })).await;
-        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r4".into() });
+        assert_eq!(
+            answer(&mut session).await,
+            SessionReply::Done { id: "r4".into() }
+        );
         stopped(&link, S1).await;
         ask(&session, serde_json::json!({ "op": "forget", "id": "r5" })).await;
-        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r5".into() });
+        assert_eq!(
+            answer(&mut session).await,
+            SessionReply::Done { id: "r5".into() }
+        );
         assert!(listed(&link).await.is_empty());
     });
     drop(endpoint);
@@ -871,6 +883,65 @@ fn a_scratch_session_runs_in_a_folder_of_its_own_under_the_scratch_folder_and_is
             "{}",
             turn.sent
         );
+    });
+    drop(endpoint);
+}
+
+#[test]
+fn a_session_opened_in_a_new_worktree_is_driven_in_the_worktree_made_for_it() {
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, APP_SERVER).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let made = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+    let endpoint = Endpoint::start(root, &codex);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let session = link.open(format!("session/{A}")).unwrap();
+        ask(
+            &session,
+            serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": repo.to_string_lossy() }),
+        )
+        .await;
+        let alpha = sent(root, "\"thread/start\"").await;
+        let mut mcp = Mcp::start(root, &alpha.env);
+        let started = mcp.call(
+            "start_session",
+            serde_json::json!({ "prompt": "build the feature", "agent": "codex", "name": "feature", "worktree": true }),
+        );
+        let dir = PathBuf::from(started["dir"].as_str().unwrap());
+        assert_ne!(dir, repo, "{started}");
+        assert!(dir.join(".git").exists(), "{started}");
+        sent(root, "build the feature").await;
+        let listed = listed(&link).await;
+        let beta = listed.iter().find(|session| session.id != A).unwrap();
+        assert_eq!(PathBuf::from(&beta.dir), dir);
     });
     drop(endpoint);
 }

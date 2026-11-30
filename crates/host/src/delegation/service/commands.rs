@@ -232,16 +232,25 @@ pub(super) async fn start(
             "a base revision needs a new worktree (worktree: true)",
         ));
     }
-    if let Some(sessions) = &context.sessions
-        // A new worktree is made only for a session in a terminal yet.
-        && !start.worktree
-    {
+    if let Some(sessions) = &context.sessions {
         let name = start
             .name
             .as_deref()
             .and_then(adroit_model::naming::label_of)
             .unwrap_or_else(|| adroit_model::naming::label_from(&prompt));
         let id = adroit_model::SessionId::new().to_string();
+        let worktree = match start.worktree {
+            true => {
+                let summary = prompt.lines().next().unwrap_or_default();
+                let made =
+                    adroit_vcs::worktree::create(&dir, &name, start.base.as_deref(), summary)
+                        .await
+                        .map_err(|error| Error::new(Code::Invalid, error))?;
+                Some(made)
+            }
+            false => None,
+        };
+        let dir = worktree.as_ref().map_or(dir, |made| made.path.clone());
         let dir_text = dir.to_string_lossy();
         let opening = crate::structured::Opening {
             agent: agent.key(),
@@ -255,10 +264,14 @@ pub(super) async fn start(
             profile: Some(&profile),
             permissions: start.permissions.as_ref(),
         };
-        let kept = sessions
+        // A worktree made for a session that never started is taken back.
+        let opened = sessions
             .open(&id, opening)
             .await
-            .map_err(|error| Error::new(Code::Storage, error.to_string()))?;
+            .map_err(|error| crate::starting::Failure::new(Stage::NotStarted, error.to_string()));
+        let kept = crate::starting::settled(worktree, opened)
+            .await
+            .map_err(|failure| Error::new(Code::Storage, failure.message))?;
         return answer(protocol::Started {
             id: kept.id,
             code: kept.code,
