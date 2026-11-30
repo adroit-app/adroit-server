@@ -19,12 +19,22 @@ use std::time::Duration;
 
 use adroit_drivers::DriverOutput;
 use adroit_keeper::{Answer, Attached, Client, Output, Request};
-use adroit_link::{Stream, StreamSender};
 use adroit_protocol::{
     EventKind, SessionEvent, SessionReply, SessionRequest, SessionSummary, SessionsReply,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
+
+/// Where a stream's messages are sent to its client, each one whole.
+pub type Outgoing = mpsc::Sender<Vec<u8>>;
+
+/// What a stream's client sends, each message whole, until it ends the stream.
+pub type Incoming = mpsc::Receiver<Vec<u8>>;
+
+/// The client of a stream has gone.
+struct Gone;
+
+pub mod socket;
 
 /// The prefix of a session driver's id in the keeper.
 const CHILD: &str = "session-";
@@ -273,8 +283,7 @@ impl Sessions {
 
     /// Answers the `sessions` stream: every session first, then each change,
     /// until the client ends it.
-    pub async fn serve_list(self: Arc<Self>, stream: Stream) {
-        let (sender, mut receiver) = stream.split();
+    pub async fn serve_list(self: Arc<Self>, mut receiver: Incoming, sender: Outgoing) {
         let mut changed = self.changed.subscribe();
         let sessions: Vec<SessionSummary> = {
             let logs: Vec<Arc<Log>> = self.logs.lock().unwrap().values().cloned().collect();
@@ -294,7 +303,7 @@ impl Sessions {
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
                 message = receiver.recv() => match message {
-                    Ok(Some(_)) => continue,
+                    Some(_) => continue,
                     _ => return,
                 },
             };
@@ -370,8 +379,7 @@ impl Sessions {
     }
 
     /// Answers the stream of the session `id` until the client ends it.
-    pub async fn serve(self: Arc<Self>, stream: Stream, id: String) {
-        let (sender, mut receiver) = stream.split();
+    pub async fn serve(self: Arc<Self>, mut receiver: Incoming, sender: Outgoing, id: String) {
         let log = self.log(&id);
         let (answers, mut answered) = mpsc::unbounded_channel();
         log.answers.lock().unwrap().push(answers);
@@ -386,7 +394,7 @@ impl Sessions {
                     continue;
                 }
             };
-            let Ok(Some(message)) = message else {
+            let Some(message) = message else {
                 break;
             };
             let request = match serde_json::from_slice::<SessionRequest>(&message) {
@@ -582,6 +590,52 @@ impl Sessions {
     }
 }
 
+/// The sessions this work host drives through their agents' protocols, their
+/// drivers kept by this instance's keeper: none when the keeper cannot be
+/// started, which leaves the rest of the work host as it is.
+pub async fn start() -> Option<Arc<Sessions>> {
+    let keeper = match crate::keeping::ensure().await {
+        Ok(keeper) => keeper,
+        Err(error) => {
+            tracing::warn!(%error, "cannot start the keeper; sessions on streams are off");
+            return None;
+        }
+    };
+    let mut agents = HashMap::new();
+    // Each agent's program `ADROIT_<AGENT>` names, else the one on `PATH`.
+    for (agent, variable) in [
+        ("codex", "ADROIT_CODEX"),
+        ("pi", "ADROIT_PI"),
+        ("claude", "ADROIT_CLAUDE"),
+        ("opencode", "ADROIT_OPENCODE"),
+    ] {
+        if let Some(program) = std::env::var_os(variable).filter(|program| !program.is_empty()) {
+            agents.insert(agent.to_string(), PathBuf::from(program));
+        }
+    }
+    let sessions = Sessions::new(keeper, crate::work_host::adroit_program(), agents);
+    if let Err(error) = sessions.resume().await {
+        tracing::warn!(%error, "cannot follow the sessions the keeper holds");
+    }
+    Some(sessions)
+}
+
+/// Serves `sessions` on their socket for as long as the future is polled.
+pub async fn serve(sessions: Arc<Sessions>) {
+    let path = socket::path();
+    let bound = path
+        .parent()
+        .map_or(Ok(()), adroit_sys::fs::private_dir)
+        .and_then(|()| crate::work_host::bind_private(&path));
+    match bound {
+        Ok(listener) => socket::serve(listener, sessions).await,
+        Err(error) => {
+            tracing::warn!(%error, socket = %path.display(), "cannot serve the sessions");
+            std::future::pending().await
+        }
+    }
+}
+
 /// What a start asks of the agent beyond which it is and where.
 #[derive(Clone, Copy, Default)]
 struct Asked<'a> {
@@ -641,7 +695,7 @@ async fn read_driver(
 }
 
 /// Sends `log` from `from` on, then each event as it is logged.
-async fn forward(log: Arc<Log>, from: u64, sender: StreamSender) {
+async fn forward(log: Arc<Log>, from: u64, sender: Outgoing) {
     let mut told = log.told.subscribe();
     let (truncated, held) = log.from(from);
     if let Some(first) = truncated
@@ -685,14 +739,16 @@ async fn forward(log: Arc<Log>, from: u64, sender: StreamSender) {
     }
 }
 
-async fn send(sender: &StreamSender, reply: &SessionReply) -> Result<(), adroit_link::Error> {
+async fn send(sender: &Outgoing, reply: &SessionReply) -> Result<(), Gone> {
     sender
         .send(serde_json::to_vec(reply).expect("a reply serializes"))
         .await
+        .map_err(|_| Gone)
 }
 
-async fn send_list(sender: &StreamSender, reply: &SessionsReply) -> Result<(), adroit_link::Error> {
+async fn send_list(sender: &Outgoing, reply: &SessionsReply) -> Result<(), Gone> {
     sender
         .send(serde_json::to_vec(reply).expect("a reply serializes"))
         .await
+        .map_err(|_| Gone)
 }

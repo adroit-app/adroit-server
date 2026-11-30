@@ -12,6 +12,11 @@ impl Hosts for Echoes {
     fn sockets(&self) -> std::io::Result<(PathBuf, PathBuf)> {
         Ok((self.work.clone(), self.terminal.clone()))
     }
+
+    // Never the instance's own, which a test must not reach.
+    fn sessions(&self) -> PathBuf {
+        self.work.with_file_name("sessions.sock")
+    }
 }
 
 fn echo(path: &Path, tag: &'static [u8]) {
@@ -48,7 +53,6 @@ async fn endpoint(dir: &Path, listen: &[std::net::SocketAddr]) -> Running {
         listen,
         Some(dir.join("web")),
         Arc::new(hosts),
-        None,
     )
     .await
     .unwrap()
@@ -92,6 +96,51 @@ async fn a_local_client_reaches_the_work_host_on_control_and_the_terminal_host_o
 }
 
 #[tokio::test]
+async fn a_session_stream_reaches_the_work_hosts_sessions_one_message_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    // Sessions that say back each line they are sent, the stream's name first.
+    let listener = adroit_sys::local::Listener::bind(dir.path().join("sessions.sock")).unwrap();
+    tokio::spawn(async move {
+        while let Ok(stream) = listener.accept().await {
+            tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(stream);
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if write
+                        .write_all(format!("{line}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let running = endpoint(dir.path(), &[]).await;
+    let server = adroit_link::local::server_in(dir.path().join("state")).unwrap();
+    let (read, write) = byte_stream(
+        tokio::net::UnixStream::connect(&running.socket)
+            .await
+            .unwrap(),
+    );
+    let link = connect(read, write, &Identity::generate(), server)
+        .await
+        .unwrap();
+    let mut stream = link.open("session/s1").unwrap();
+    stream
+        .send("{\n  \"op\": \"subscribe\",\n  \"from\": 1\n}")
+        .await
+        .unwrap();
+    let mut next = async || {
+        let message = tokio::time::timeout(Duration::from_secs(10), stream.recv());
+        String::from_utf8(message.await.unwrap().unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(next().await, r#"{"stream":"session/s1"}"#);
+    assert_eq!(next().await, r#"{"from":1,"op":"subscribe"}"#);
+}
+
+#[tokio::test]
 async fn a_stream_the_server_does_not_serve_is_reset() {
     let dir = tempfile::tempdir().unwrap();
     let running = endpoint(dir.path(), &[]).await;
@@ -104,7 +153,7 @@ async fn a_stream_the_server_does_not_serve_is_reset() {
     let link = connect(read, write, &Identity::generate(), server)
         .await
         .unwrap();
-    let mut stream = link.open("session/none").unwrap();
+    let mut stream = link.open("nothing/known").unwrap();
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(10), stream.recv())
             .await

@@ -5,7 +5,8 @@
 //! is registered with no pairing; any other links over TCP, as a raw byte
 //! stream or a WebSocket, once it has paired. Every `control` stream a link
 //! opens is relayed to the work host's socket, and every `terminal/<name>`
-//! stream to the terminal host's, as bytes.
+//! stream to the terminal host's, as bytes; every `session/<id>` and
+//! `sessions` stream to the work host's sessions socket, message by message.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +18,6 @@ use adroit_link::{
 };
 use adroit_protocol::StreamName;
 
-use crate::structured::Sessions;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -112,6 +112,11 @@ impl Drop for Running {
 pub trait Hosts: Send + Sync + 'static {
     /// The work host's socket and the terminal host's.
     fn sockets(&self) -> std::io::Result<(PathBuf, PathBuf)>;
+
+    /// The socket of the sessions the work host drives.
+    fn sessions(&self) -> PathBuf {
+        crate::structured::socket::path()
+    }
 }
 
 /// Starts an endpoint with the files in `files`, listening on its local
@@ -121,7 +126,6 @@ pub async fn start(
     listen: &[std::net::SocketAddr],
     web: Option<PathBuf>,
     hosts: Arc<dyn Hosts>,
-    sessions: Option<Arc<Sessions>>,
 ) -> std::io::Result<Running> {
     let web: Option<Arc<Path>> = web.map(Into::into);
     adroit_sys::fs::private_dir(&files.dir)?;
@@ -134,16 +138,16 @@ pub async fn start(
     let _ = std::fs::remove_file(&files.socket);
     let local = tokio::net::UnixListener::bind(&files.socket)?;
     {
-        let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
+        let (server, hosts) = (server.clone(), hosts.clone());
         tasks.push(tokio::spawn(async move {
             while let Ok((stream, _)) = local.accept().await {
                 let origin = adroit_link::local::origin_of(&stream).unwrap_or(Origin::Elsewhere);
-                let (server, hosts, sessions) = (server.clone(), hosts.clone(), sessions.clone());
+                let (server, hosts) = (server.clone(), hosts.clone());
                 tokio::spawn(async move {
                     let (read, write) = byte_stream(stream);
                     if let Ok(Accepted::Link(connection)) = server.accept(read, write, origin).await
                     {
-                        relay(connection, hosts, sessions).await;
+                        relay(connection, hosts).await;
                     }
                 });
             }
@@ -154,15 +158,13 @@ pub async fn start(
     for address in listen {
         let listener = TcpListener::bind(address).await?;
         listening.push(listener.local_addr()?);
-        let (server, hosts, sessions, web) =
-            (server.clone(), hosts.clone(), sessions.clone(), web.clone());
+        let (server, hosts, web) = (server.clone(), hosts.clone(), web.clone());
         tasks.push(tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (server, hosts, sessions, web) =
-                    (server.clone(), hosts.clone(), sessions.clone(), web.clone());
+                let (server, hosts, web) = (server.clone(), hosts.clone(), web.clone());
                 tokio::spawn(async move {
                     if let Ok(Some(connection)) = admit_tcp(&server, stream, web.as_deref()).await {
-                        relay(connection, hosts, sessions).await;
+                        relay(connection, hosts).await;
                     }
                 });
             }
@@ -231,22 +233,16 @@ async fn admit_tcp(
 
 /// Relays every stream `connection` opens to the host it names, until the
 /// link closes.
-pub async fn relay(
-    mut connection: Connection,
-    hosts: Arc<dyn Hosts>,
-    sessions: Option<Arc<Sessions>>,
-) {
+pub async fn relay(mut connection: Connection, hosts: Arc<dyn Hosts>) {
     while let Some(stream) = connection.accept().await {
-        let (hosts, sessions) = (hosts.clone(), sessions.clone());
+        let hosts = hosts.clone();
         tokio::spawn(async move {
-            match (stream.name().parse::<StreamName>(), sessions) {
-                (Ok(StreamName::Session(id)), Some(sessions)) => {
-                    return sessions.serve(stream, id).await;
+            match stream.name().parse::<StreamName>() {
+                Ok(StreamName::Session(_) | StreamName::Sessions) => {
+                    let _ = crate::structured::socket::relay(stream, &hosts.sessions()).await;
+                    return;
                 }
-                (Ok(StreamName::File), _) => return crate::files::serve(stream).await,
-                (Ok(StreamName::Sessions), Some(sessions)) => {
-                    return sessions.serve_list(stream).await;
-                }
+                Ok(StreamName::File) => return crate::files::serve(stream).await,
                 _ => {}
             }
             let _ = relay_stream(stream, hosts.as_ref()).await;
@@ -431,19 +427,10 @@ async fn serve(files: &Files, listen: Option<String>, web: Option<String>) -> st
         None => vec![(std::net::Ipv6Addr::UNSPECIFIED, DEFAULT_PORT).into()],
     };
     let hosts: Arc<dyn Hosts> = Arc::new(Discovered);
-    let sessions = structured_sessions().await;
-    let running = match start(
-        files,
-        &addresses,
-        web.clone(),
-        hosts.clone(),
-        sessions.clone(),
-    )
-    .await
-    {
+    let running = match start(files, &addresses, web.clone(), hosts.clone()).await {
         Err(error) if addresses == [(std::net::Ipv6Addr::UNSPECIFIED, DEFAULT_PORT).into()] => {
             let fallback = [(std::net::Ipv4Addr::UNSPECIFIED, DEFAULT_PORT).into()];
-            start(files, &fallback, web.clone(), hosts, sessions)
+            start(files, &fallback, web.clone(), hosts)
                 .await
                 .map_err(|_| error)?
         }
@@ -458,36 +445,6 @@ async fn serve(files: &Files, listen: Option<String>, web: Option<String>) -> st
     );
     keep_hosts_up().await;
     Ok(0)
-}
-
-/// The sessions this endpoint drives through their agents' protocols, their
-/// drivers kept by this instance's keeper: none when the keeper cannot be
-/// started, which leaves the hosts reachable all the same.
-async fn structured_sessions() -> Option<Arc<Sessions>> {
-    let keeper = match crate::keeping::ensure().await {
-        Ok(keeper) => keeper,
-        Err(error) => {
-            tracing::warn!(%error, "cannot start the keeper; sessions on streams are off");
-            return None;
-        }
-    };
-    let mut agents = std::collections::HashMap::new();
-    // Each agent's program `ADROIT_<AGENT>` names, else the one on `PATH`.
-    for (agent, variable) in [
-        ("codex", "ADROIT_CODEX"),
-        ("pi", "ADROIT_PI"),
-        ("claude", "ADROIT_CLAUDE"),
-        ("opencode", "ADROIT_OPENCODE"),
-    ] {
-        if let Some(program) = std::env::var_os(variable).filter(|program| !program.is_empty()) {
-            agents.insert(agent.to_string(), PathBuf::from(program));
-        }
-    }
-    let sessions = Sessions::new(keeper, crate::work_host::adroit_program(), agents);
-    if let Err(error) = sessions.resume().await {
-        tracing::warn!(%error, "cannot follow the sessions the keeper holds");
-    }
-    Some(sessions)
 }
 
 fn short(fingerprint: &Fingerprint) -> String {

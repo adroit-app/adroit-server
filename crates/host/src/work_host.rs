@@ -603,9 +603,11 @@ pub fn adroit_program() -> PathBuf {
 /// from a terminal host of a build that still serves it.
 const CLAIM_AGAIN: Duration = Duration::from_secs(2);
 
-/// Serve delegation and judge sessions, for as long as the future is polled;
-/// until the state can be claimed, try again now and then, as a terminal
-/// host of a build from before the work host still holds it.
+/// Serve delegation, judge sessions and drive the sessions driven through
+/// their agents' protocols, for as long as the future is polled; until the
+/// state can be claimed, try again now and then, as a terminal host of a build
+/// from before the work host still holds it. Only the work host that holds the
+/// claim drives sessions, so no two follow one keeper's drivers.
 async fn delegation() {
     let mut told = false;
     let _service = loop {
@@ -627,7 +629,10 @@ async fn delegation() {
             }
         }
     };
-    std::future::pending::<()>().await;
+    match crate::structured::start().await {
+        Some(sessions) => crate::structured::serve(sessions).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// Serve as the work host at `socket` until asked to stop: the work, read
