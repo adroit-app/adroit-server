@@ -574,12 +574,68 @@ impl Codex {
                     step.event(EventKind::AskClosed { ask, answer: None });
                 }
             }
+            method if notice(method) => {}
             _ => step.event(EventKind::Other {
                 agent: AGENT.into(),
                 raw: message.clone(),
             }),
         }
     }
+}
+
+/// Whether the notification `method` only tells how the app server or the
+/// thread stands for the moment, or what an item or a turn told in full
+/// already: limits, statuses, settings, a command's output as it comes, a
+/// hook, and the like, which no client shows in the conversation. Warnings,
+/// errors and what is not known yet still come out as they came.
+fn notice(method: &str) -> bool {
+    matches!(
+        method,
+        "account/rateLimits/updated"
+            | "account/updated"
+            | "account/login/completed"
+            | "account/gatewayOAuth/changed"
+            | "app/list/updated"
+            | "skills/changed"
+            | "project/changed"
+            | "fs/changed"
+            | "remoteControl/status/changed"
+            | "mcpServer/startupStatus/updated"
+            | "mcpServer/oauthLogin/completed"
+            | "externalAgentConfig/import/progress"
+            | "externalAgentConfig/import/completed"
+            | "fuzzyFileSearch/sessionUpdated"
+            | "fuzzyFileSearch/sessionCompleted"
+            | "command/exec/outputDelta"
+            | "process/outputDelta"
+            | "process/exited"
+            | "thread/status/changed"
+            | "thread/started"
+            | "thread/settings/updated"
+            | "thread/name/updated"
+            | "thread/queue/changed"
+            | "thread/prediction/updated"
+            | "thread/attachment/updated"
+            | "thread/project/updated"
+            | "thread/environment/connected"
+            | "thread/environment/disconnected"
+            | "turn/diff/updated"
+            | "turn/moderationMetadata"
+            | "model/safetyBuffering/updated"
+            | "item/commandExecution/outputDelta"
+            | "item/commandExecution/terminalInteraction"
+            | "item/fileChange/outputDelta"
+            | "item/fileChange/patchUpdated"
+            | "item/mcpToolCall/progress"
+            | "item/reasoning/summaryPartAdded"
+            | "item/plan/delta"
+            | "item/autoApprovalReview/started"
+            | "item/autoApprovalReview/completed"
+            | "hook/started"
+            | "hook/completed"
+            | "rawResponse/completed"
+            | "rawResponseItem/completed"
+    )
 }
 
 /// An ask's id, from the JSON-RPC id of the request it answers.

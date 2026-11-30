@@ -253,6 +253,33 @@ fn an_interrupt_with_no_turn_in_flight_fails_and_one_in_flight_is_sent() {
 }
 
 #[test]
+fn the_app_server_s_progress_and_status_notices_are_not_logged() {
+    let mut codex = started();
+    for method in [
+        "account/rateLimits/updated",
+        "account/updated",
+        "thread/status/changed",
+        "thread/started",
+        "thread/settings/updated",
+        "thread/name/updated",
+        "turn/diff/updated",
+        "item/commandExecution/outputDelta",
+        "item/fileChange/outputDelta",
+        "item/mcpToolCall/progress",
+        "item/reasoning/summaryPartAdded",
+        "item/plan/delta",
+        "mcpServer/startupStatus/updated",
+        "skills/changed",
+        "hook/started",
+        "hook/completed",
+        "rawResponseItem/completed",
+    ] {
+        let step = codex.message(json!({ "method": method, "params": {} }));
+        assert!(step.out.is_empty(), "{method} came out as {:?}", step.out);
+    }
+}
+
+#[test]
 fn what_adroit_cannot_answer_is_refused_and_shown_as_it_came() {
     let mut codex = started();
     let step =
