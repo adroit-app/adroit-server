@@ -1108,9 +1108,9 @@ mod tests {
         (dir, socket)
     }
 
-    fn composed(asked: u64) -> Vec<Change> {
-        vec![Change::Prompt(PromptChange::Composed {
-            composed: adroit_protocol::Composed {
+    fn history(asked: u64) -> Vec<Change> {
+        vec![Change::Prompt(PromptChange::History {
+            read: adroit_protocol::HistoryRead {
                 asked,
                 ..Default::default()
             },
@@ -1131,13 +1131,10 @@ mod tests {
             }
         );
         assert_eq!(window.told().await, Event::Snapshot(Box::default()));
-        watched.record(composed(1));
-        watched.record(composed(2));
+        watched.record(history(1));
+        watched.record(history(2));
         for seq in 1..=2 {
-            assert_eq!(
-                window.told().await,
-                patch(seq).changes(composed(seq)).into()
-            );
+            assert_eq!(window.told().await, patch(seq).changes(history(seq)).into());
         }
     }
 

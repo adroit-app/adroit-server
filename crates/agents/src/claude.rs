@@ -2,11 +2,6 @@
 //! keeps of their conversations.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
-
-use adroit_model::{ParseError, Running};
-use tokio::process::Command;
 
 mod adapter;
 pub use adapter::Claude;
@@ -19,27 +14,10 @@ mod past;
 pub mod places;
 pub mod usage;
 
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("cannot run {program}: {source}")]
-    Spawn {
-        program: String,
-        source: std::io::Error,
-    },
-    #[error("{program} failed: {stderr}")]
-    Failed { program: String, stderr: String },
-    #[error("{program} did not answer in time")]
-    Unanswered { program: String },
-    #[error(transparent)]
-    Sessions(#[from] ParseError),
-}
-
 /// The program used to reach Claude Code: `$ADROIT_CLAUDE`, or `claude`.
 pub fn claude_program() -> String {
     std::env::var("ADROIT_CLAUDE").unwrap_or_else(|_| "claude".into())
 }
-
-use crate::Started;
 
 /// The environment Claude Code runs in when adroit starts it: told the
 /// console draws Kitty graphics, which it would not believe of a terminal
@@ -108,57 +86,6 @@ pub(crate) fn denies(name: &str) -> bool {
         .iter()
         .any(|family| name.starts_with(family))
         || (name.starts_with("CLAUDE_CODE_SKIP_") && name.ends_with("_AUTH"))
-}
-
-/// How long Claude Code is given to list its sessions.
-const LISTING: Duration = Duration::from_secs(10);
-
-/// The conversations running in a terminal of their own, adroit's sessions
-/// among them, which Claude Code, started by `start`, lists.
-pub async fn list_sessions(
-    start: impl FnOnce(Vec<String>) -> Started,
-) -> Result<Vec<Running>, Error> {
-    list_sessions_within(LISTING, start).await
-}
-
-async fn list_sessions_within(
-    limit: Duration,
-    start: impl FnOnce(Vec<String>) -> Started,
-) -> Result<Vec<Running>, Error> {
-    let (program, args, env) = start(vec!["agents".into(), "--json".into()]);
-    let mut cmd = Command::new(&program);
-    cmd.args(args)
-        .envs(env)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let Ok(ended) = tokio::time::timeout(limit, cmd.output()).await else {
-        return Err(Error::Unanswered { program });
-    };
-    match ended {
-        Err(source) => Err(Error::Spawn { program, source }),
-        Ok(out) if !out.status.success() => Err(Error::Failed {
-            program,
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        }),
-        Ok(out) => Ok(parse_listing(&String::from_utf8_lossy(&out.stdout))?),
-    }
-}
-
-/// The sessions in `out`, read from the first line a listing can be read
-/// from: a shell that starts Claude Code may print from its startup files
-/// first, lines starting with `[` among them.
-fn parse_listing(out: &str) -> Result<Vec<Running>, ParseError> {
-    let starts = std::iter::once(0).chain(out.match_indices("\n[").map(|(at, _)| at + 1));
-    let mut failed = None;
-    for at in starts {
-        match adroit_model::parse_agents(&out[at..]) {
-            Ok(sessions) => return Ok(sessions),
-            Err(e) => {
-                failed.get_or_insert(e);
-            }
-        }
-    }
-    Err(failed.expect("the whole output is tried"))
 }
 
 /// How a session runs: the model, the permission mode, the tools denied it
@@ -309,14 +236,6 @@ pub fn shell_line(prompt: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    #[cfg_attr(windows, ignore = "runs Unix programs")]
-    async fn a_listing_claude_code_never_gives_is_given_up() {
-        let stuck = |_| ("sleep".to_string(), vec!["30".to_string()], Vec::new());
-        let listed = list_sessions_within(Duration::from_millis(50), stuck).await;
-        assert!(matches!(listed, Err(Error::Unanswered { .. })));
-    }
 
     #[test]
     fn a_session_starts_named_with_its_conversation_and_first_prompt() {
@@ -506,20 +425,5 @@ mod tests {
     fn a_bang_anywhere_but_first_leaves_the_prompt_a_message() {
         assert_eq!(shell_line("say !this"), None);
         assert_eq!(shell_line(" !ls"), None);
-    }
-
-    #[tokio::test]
-    #[cfg_attr(windows, ignore = "fakes the agent with a shell script")]
-    async fn the_listing_is_read_past_what_a_shell_starting_claude_code_prints() {
-        let listing = r#"[{"pid":1,"cwd":"/r","kind":"interactive","sessionId":"abc"}]"#;
-        let start = |_| {
-            let script = format!("echo welcome; echo '[INFO] ready'; echo '{listing}'");
-            ("sh".to_string(), vec!["-c".to_string(), script], Vec::new())
-        };
-
-        let got = list_sessions(start).await.unwrap();
-
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].session_id, "abc");
     }
 }

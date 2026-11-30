@@ -275,11 +275,7 @@ impl Host {
             }
             // The connection keeps the name, knowing its environment.
             Request::Call { .. } => Vec::new(),
-            job @ (Request::Stop { .. }
-            | Request::Kill { .. }
-            | Request::Rename { .. }
-            | Request::HandBackName { .. }
-            | Request::TakeRequests { .. }
+            job @ (Request::TakeRequests { .. }
             | Request::ApproveRelay { .. }
             | Request::DeclineRelay { .. }
             | Request::Release { .. }
@@ -291,9 +287,6 @@ impl Host {
                 let _ = self.jobs.send((window, job));
                 Vec::new()
             }
-            // What a window says of an agent's screen and what it types into
-            // one, which agents in terminals took; they run driven now.
-            Request::Redrawn { .. } | Request::Compose { .. } | Request::Typed { .. } => Vec::new(),
             Request::CommandsWanted => {
                 self.commands.send_modify(|n| *n += 1);
                 Vec::new()
@@ -622,12 +615,11 @@ fn in_sight(change: &Change, sight: &Sight) -> bool {
         Change::Pick(PickChange::Left) => true,
         Change::Place(PlaceChange::Read { read }) => sight.place.as_ref() == Some(&read.worktree),
         Change::Place(PlaceChange::Left) => true,
-        Change::Prompt(PromptChange::History { .. } | PromptChange::Composed { .. }) => true,
+        Change::Prompt(PromptChange::History { .. }) => true,
         Change::Prompt(PromptChange::Commands { read }) => {
             sight.commands.as_ref().is_some_and(|s| read.is_for(s))
         }
         Change::Config(_) => true,
-        Change::Console(_) => true,
     }
 }
 

@@ -34,9 +34,6 @@ pub(crate) fn asks(watched: Watched, judged: Arc<watch::Sender<Judged>>) -> Asks
     })
 }
 
-/// What a client is told that asks the work host of an agent in a terminal.
-const DRIVEN: &str = "agents run as driven sessions: open the session's stream, session/<id>, to start it or prompt it";
-
 async fn answer(watched: &Watched, judged: &watch::Sender<Judged>, ask: Ask) -> Answer {
     if matches!(
         &ask,
@@ -65,8 +62,6 @@ async fn answer(watched: &Watched, judged: &watch::Sender<Judged>, ask: Ask) -> 
         Ask::Apply { .. } | Ask::MutationStatus { .. } | Ask::MutationEpoch => {
             Err("mutation admission belongs to the work connection".into())
         }
-        // Agents run as driven sessions, reached on their own streams.
-        Ask::SubmitPrompt { .. } | Ask::StartSession(_) => Err(DRIVEN.into()),
         Ask::StartTerminal(start) => start_terminal(watched, *start).await,
         Ask::TerminalHost => terminal_host::judged(judged.subscribe())
             .await

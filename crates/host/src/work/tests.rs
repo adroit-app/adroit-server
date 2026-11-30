@@ -1,7 +1,7 @@
 use adroit_model::links::Links;
 use adroit_model::repository::{Listing, Spot};
 use adroit_model::testing::{session, shell};
-use adroit_model::{Agent, Past, Session};
+use adroit_model::{Agent, Past};
 use adroit_protocol::testing::{listed, snapshot};
 use adroit_protocol::{
     Event, Offers, PastChange, PastSight, PastWork, PickSight, RepositoryRead, RepositorySight,
@@ -249,19 +249,12 @@ fn what_takes_a_while_is_queued_for_the_background_and_answers_nothing_at_once()
     let mut host = Host::default();
     let mut jobs = host.take_jobs().expect("taken once");
     assert!(host.take_jobs().is_none());
-    let stop = Request::Stop {
-        session: Box::new(Session::default()),
-    };
-    let rename = Request::Rename {
-        id: "0a".into(),
-        name: "fixer".into(),
-        was: "fix".into(),
-        agent: Agent::Claude,
-    };
-    assert!(host.on(stop.clone()).is_empty());
-    assert!(host.on(rename.clone()).is_empty());
-    assert_eq!(jobs.try_recv().ok(), Some((LONE, stop)));
-    assert_eq!(jobs.try_recv().ok(), Some((LONE, rename)));
+    let end = Request::EndTerminal { id: 7 };
+    let keep = Request::KeepWorkspace { dir: "/w".into() };
+    assert!(host.on(end.clone()).is_empty());
+    assert!(host.on(keep.clone()).is_empty());
+    assert_eq!(jobs.try_recv().ok(), Some((LONE, end)));
+    assert_eq!(jobs.try_recv().ok(), Some((LONE, keep)));
 }
 
 #[test]
@@ -406,8 +399,7 @@ fn changes(event: Option<Event>) -> Vec<DetailsChange> {
                 | Change::Pick(_)
                 | Change::Place(_)
                 | Change::Prompt(_)
-                | Change::Config(_)
-                | Change::Console(_) => None,
+                | Change::Config(_) => None,
             })
             .collect(),
         _ => Vec::new(),
@@ -590,8 +582,7 @@ fn tree_changes(events: Vec<Event>) -> Vec<TreeChange> {
             | Change::Pick(_)
             | Change::Place(_)
             | Change::Prompt(_)
-            | Change::Config(_)
-            | Change::Console(_) => None,
+            | Change::Config(_) => None,
         })
         .collect()
 }
@@ -887,27 +878,4 @@ fn the_lister_is_told_when_to_list_again() {
     let relist = host.relist();
     assert!(host.on(Request::Relist).is_empty());
     assert!(relist.has_changed().unwrap());
-}
-
-#[test]
-fn what_a_window_says_of_an_agent_s_screen_or_its_typing_is_taken_for_nothing() {
-    let mut host = two_windows("a", "b");
-    for asked in [
-        Request::Redrawn {
-            session: "a".into(),
-            agent: Agent::Claude,
-        },
-        Request::Compose {
-            asked: 1,
-            agent: Agent::Claude,
-            text: "fix".into(),
-            images: Vec::new(),
-        },
-        Request::Typed {
-            inputs: BTreeMap::from([(7, 1_000)]),
-            entered: BTreeMap::from([(7, 1_000)]),
-        },
-    ] {
-        assert!(host.handle(A, asked).is_empty());
-    }
 }

@@ -12,10 +12,6 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::watch::Watched;
 use crate::work::WindowId;
 
-/// What a window is told that asks of an agent in a terminal.
-const DRIVEN: &str =
-    "agents run as driven sessions: ask it of the session on its stream, session/<id>";
-
 /// Carry out each request `jobs` brings, for as long as the host lives.
 pub(crate) async fn run(watched: Watched, mut jobs: UnboundedReceiver<(WindowId, Request)>) {
     while let Some((window, job)) = jobs.recv().await {
@@ -32,12 +28,6 @@ pub(crate) async fn apply(watched: &Watched, window: WindowId, mut job: Request)
     }
     let uncertain_error = crate::remote::active() && matches!(&job, Request::EndTerminal { .. });
     let result = match job {
-        // What a session in a terminal took, which agents no longer run in.
-        Request::Stop { .. }
-        | Request::Kill { .. }
-        | Request::Rename { .. }
-        | Request::HandBackName { .. }
-        | Request::Typed { .. } => Err(DRIVEN.into()),
         Request::TakeRequests { id, from, taken_up } => {
             take_requests(watched, id, from, taken_up).await
         }

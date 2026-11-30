@@ -240,12 +240,8 @@ fn remote_jobs_cannot_change_another_environments_terminal_by_runtime_id() {
             tags: [(adroit_host::environment::TAG, "personal"), ("adroit.kind", "codex"), ("adroit.name", "personal"), ("adroit.cwd", hosts.0.path().to_str().unwrap())].into_iter().flat_map(|(key, value)| adroit_term::tags::tagged(key, value)).collect(),
             ..Default::default()
         }).await.unwrap();
-        let session = adroit_model::Session { id: format!("{id:032x}"), ..Default::default() };
         let jobs = [
             Request::Release { id },
-            Request::Rename { id: session.id.clone(), name: "foreign".into(), was: "personal".into(), agent: adroit_model::Agent::Codex },
-            Request::Kill { session: Box::new(session.clone()), process: adroit_model::Process::default() },
-            Request::Stop { session: Box::new(session) },
             Request::EndTerminal { id },
         ];
         for (index, job) in jobs.into_iter().enumerate() {
@@ -265,11 +261,7 @@ fn remote_jobs_cannot_change_another_environments_terminal_by_runtime_id() {
                 }
             }).await.unwrap();
             let shown = format!("{answer:?}");
-            // What only an agent in a terminal took is refused whatever it names.
-            let why = match index {
-                0 | 4 => "the session belongs to another working environment",
-                _ => "agents run as driven sessions: ask it of the session on its stream, session/<id>",
-            };
+            let why = "the session belongs to another working environment";
             assert!(matches!(answer, Answer::Mutation { status: MutationState::Result { answer } } if matches!(*answer, Answer::Failed { ref text } if text == why)), "job {index} was not refused as it should be: {shown}");
             let listed = daemon.sessions().await.unwrap();
             assert!(listed.iter().any(|s| s.id == id && !s.exited));
