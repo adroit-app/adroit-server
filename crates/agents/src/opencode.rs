@@ -33,6 +33,9 @@ const STANDALONE: &str = "--standalone";
 /// from.
 const FRAGMENT: &str = "--adroit-config";
 
+/// The variable OpenCode's server takes the password of its clients from.
+pub const SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
+
 /// The variable OpenCode reads configuration from over its files.
 const CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 

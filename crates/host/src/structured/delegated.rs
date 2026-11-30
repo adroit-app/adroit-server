@@ -388,7 +388,12 @@ fn given(
             args.extend(adapter.instruction_args(instructions));
         }
     }
-    let (started, args, env) = adroit_agents::launch_in(context, args, Vec::new());
+    let (started, mut args, env) = adroit_agents::launch_in(context, args, Vec::new());
+    if agent == Agent::OpenCode {
+        // The driver sets it for its own client alone; a login of its own
+        // would take it away, leaving the server open to anyone.
+        adroit_agents::own_login::handing(&mut args, adroit_agents::opencode::SERVER_PASSWORD);
+    }
     options.extend(["--program".to_string(), started]);
     options.extend(args.into_iter().flat_map(|arg| ["--arg".to_string(), arg]));
     Ok((options, env))
@@ -501,6 +506,24 @@ mod tests {
         let args = handed(&options);
         assert_eq!(&args[..3], ["-l", "-i", "-c"]);
         assert!(args.contains(&"codex".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn a_driven_opencode_in_a_login_of_its_own_is_handed_the_password_of_its_server() {
+        let home = tempfile::tempdir().unwrap();
+        let mut context = builtin(Agent::OpenCode);
+        context.home = Some(home.path().join("work"));
+        context.adroit = "/bin/adroit".into();
+        let state = tempfile::tempdir().unwrap();
+        let (options, _) = given_to(&context, state.path());
+        let args = handed(&options);
+        let at = args.iter().position(|arg| arg == "--hand").expect("handed");
+        assert_eq!(args[at + 1], adroit_agents::opencode::SERVER_PASSWORD);
+        let login = args
+            .iter()
+            .position(|arg| arg == adroit_agents::own_login::SUBCOMMAND)
+            .unwrap();
+        assert!(at > login, "{args:?}");
     }
 
     #[test]

@@ -68,6 +68,21 @@ pub const SUBCOMMAND: &str = "in-own-login";
 /// that its agent would otherwise remove of what it inherits.
 const KEEP: &str = "--keep";
 
+/// What names a variable [`SUBCOMMAND`] leaves as it is though the login
+/// decides on it: one the program starting the agent sets for it itself,
+/// such as the password of a server only that program is to reach.
+const HAND: &str = "--hand";
+
+/// Has the line `args`, which may start the agent through [`SUBCOMMAND`],
+/// hand the agent `name` as the program running the line sets it.
+pub fn handing(args: &mut Vec<String>, name: &str) {
+    if let Some(at) = args.iter().position(|arg| arg == SUBCOMMAND)
+        && at + 3 <= args.len()
+    {
+        args.splice(at + 3..at + 3, [HAND.to_string(), name.to_string()]);
+    }
+}
+
 /// The prefix under which [`SUBCOMMAND`] keeps the value from outside the
 /// login of a variable the login sets, for each its adapter
 /// [`AgentAdapter::kept_outside`] names, so what the agent runs can put it
@@ -131,17 +146,23 @@ fn command(
     args: &[String],
     vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<std::process::Command, String> {
-    let usage =
-        || format!("usage: adroit {SUBCOMMAND} <agent> <home> [{KEEP} <name>]… <program> [<arg>…]");
+    let usage = || {
+        format!(
+            "usage: adroit {SUBCOMMAND} <agent> <home> [{KEEP} <name>]… [{HAND} <name>]… <program> [<arg>…]"
+        )
+    };
     let [agent, home, rest @ ..] = args else {
         return Err(usage());
     };
     let mut rest: &[String] = rest;
-    let mut kept = Vec::new();
+    let (mut kept, mut handed) = (Vec::new(), Vec::new());
     while let [flag, name, more @ ..] = rest
-        && flag == KEEP
+        && (flag == KEEP || flag == HAND)
     {
-        kept.push(name.as_str());
+        match flag == KEEP {
+            true => kept.push(name.as_str()),
+            false => handed.push(name.as_str()),
+        }
         rest = more;
     }
     let [program, rest @ ..] = rest else {
@@ -162,6 +183,9 @@ fn command(
         };
         if adapter.kept_outside().contains(&n) {
             command.env(format!("{OUTSIDE}{n}"), &value);
+        }
+        if handed.contains(&n) {
+            continue;
         }
         if decides(adapter, home, n) || (adapter.removes(n) && !kept.contains(&n)) {
             command.env_remove(&name);
@@ -461,6 +485,57 @@ mod tests {
         assert_eq!(
             conflict(adapter(Agent::OpenCode), &context).as_deref(),
             Some("XDG_DATA_HOME")
+        );
+    }
+
+    #[test]
+    fn what_the_program_starting_the_agent_hands_it_itself_survives_the_login_alone() {
+        let mut args: Vec<String> = vec![
+            "/adroit".into(),
+            SUBCOMMAND.into(),
+            "opencode".into(),
+            "/w/oc".into(),
+            "opencode".into(),
+            "serve".into(),
+        ];
+        handing(&mut args, "OPENCODE_SERVER_PASSWORD");
+        assert_eq!(
+            args,
+            [
+                "/adroit",
+                SUBCOMMAND,
+                "opencode",
+                "/w/oc",
+                HAND,
+                "OPENCODE_SERVER_PASSWORD",
+                "opencode",
+                "serve"
+            ]
+        );
+        let vars = [
+            ("OPENCODE_SERVER_PASSWORD", "ours"),
+            ("OPENCODE_SERVER_USERNAME", "theirs"),
+        ];
+        let command = command(&args[2..], vars.iter().map(|(n, v)| (n.into(), v.into()))).unwrap();
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !removed.contains(&"OPENCODE_SERVER_PASSWORD".to_string()),
+            "{removed:?}"
+        );
+        assert!(
+            removed.contains(&"OPENCODE_SERVER_USERNAME".to_string()),
+            "{removed:?}"
+        );
+        let mut outside: Vec<String> = vec!["opencode".into(), "serve".into()];
+        handing(&mut outside, "OPENCODE_SERVER_PASSWORD");
+        assert_eq!(
+            outside,
+            ["opencode", "serve"],
+            "no login, nothing to hand through"
         );
     }
 
