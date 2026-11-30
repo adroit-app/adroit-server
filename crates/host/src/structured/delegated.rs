@@ -205,9 +205,15 @@ impl Delegating {
         }
     }
 
-    /// Names the session `id` anew, as its agent asks.
-    pub async fn rename(&self, id: SessionId, name: String) -> crate::delegation::Result<()> {
-        with_store(&self.root, move |store| store.rename(id, &name, false)).await
+    /// Names the session `id` anew, as `given` by a person or as its agent
+    /// asks.
+    pub async fn rename(
+        &self,
+        id: SessionId,
+        name: String,
+        given: bool,
+    ) -> crate::delegation::Result<()> {
+        with_store(&self.root, move |store| store.rename(id, &name, given)).await
     }
 
     /// The oldest message waiting for `id` but those `handed` to it already,

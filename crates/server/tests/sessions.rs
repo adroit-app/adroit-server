@@ -511,8 +511,6 @@ fn a_new_session_whose_id_is_no_uuid_is_refused_and_runs_no_agent() {
         // What this server does not serve yet is refused as such.
         let mut later = link.open(format!("session/{S1}")).unwrap();
         for (asked, request) in [
-            ("rename", serde_json::json!({ "op": "rename", "id": "r2", "name": "x" })),
-            ("forget", serde_json::json!({ "op": "forget", "id": "r2" })),
             (
                 "scratch",
                 serde_json::json!({ "op": "start", "id": "r2", "agent": "codex", "dir": dir, "scratch": true }),
@@ -661,4 +659,101 @@ fn a_driven_session_opens_another_through_adroit_s_server_and_its_message_reache
         sent(root, "after the restart").await;
     });
     drop(endpoint);
+}
+
+/// The next reply on `stream` that is no event of the log.
+async fn answer(stream: &mut adroit_link::Stream) -> SessionReply {
+    loop {
+        match reply(stream).await {
+            SessionReply::Event(_) | SessionReply::CaughtUp { .. } => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Waits until `link` lists the session `id` as its driver not running.
+async fn stopped(link: &adroit_link::Connection, id: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while listed(link)
+            .await
+            .iter()
+            .any(|session| session.id == id && session.running)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the driver ended");
+}
+
+#[test]
+fn a_session_renamed_keeps_its_name_and_one_forgotten_once_its_driver_ended_is_gone_for_good() {
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, APP_SERVER).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let endpoint = Endpoint::start(root, &codex);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let mut session = link.open(format!("session/{S1}")).unwrap();
+        let dir = root.to_string_lossy();
+        ask(
+            &session,
+            serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": dir }),
+        )
+        .await;
+        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r1".into() });
+        let mut watching = link.open("sessions").unwrap();
+        let _first = reply_list(&mut watching).await;
+        ask(
+            &session,
+            serde_json::json!({ "op": "rename", "id": "r2", "name": "the fix" }),
+        )
+        .await;
+        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r2".into() });
+        // The change is told on the sessions stream.
+        loop {
+            if let SessionsReply::Changed { session } = reply_list(&mut watching).await
+                && session.name.as_deref() == Some("the fix")
+            {
+                break;
+            }
+        }
+        // Its agent's tools see the name the user gave.
+        let env = sent(root, "\"thread/start\"").await.env;
+        let mut mcp = Mcp::start(root, &env);
+        let listed_by_tools = mcp.call("sessions", serde_json::json!({}));
+        assert_eq!(listed_by_tools[0]["name"], "the fix", "{listed_by_tools}");
+
+        // A session whose driver runs is not forgotten.
+        ask(&session, serde_json::json!({ "op": "forget", "id": "r3" })).await;
+        assert!(
+            matches!(answer(&mut session).await, SessionReply::Failed { id, .. } if id == "r3")
+        );
+        ask(&session, serde_json::json!({ "op": "stop", "id": "r4" })).await;
+        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r4".into() });
+        stopped(&link, S1).await;
+        ask(&session, serde_json::json!({ "op": "forget", "id": "r5" })).await;
+        assert_eq!(answer(&mut session).await, SessionReply::Done { id: "r5".into() });
+        assert!(listed(&link).await.is_empty());
+    });
+    drop(endpoint);
+    // Nor does a work host that starts again list it.
+    let endpoint = Endpoint::start(root, &codex);
+    runtime.block_on(async {
+        let link = link(root).await;
+        assert!(listed(&link).await.is_empty());
+    });
+    drop(endpoint);
+}
+
+async fn reply_list(stream: &mut adroit_link::Stream) -> SessionsReply {
+    let message = tokio::time::timeout(Duration::from_secs(20), stream.recv())
+        .await
+        .expect("in time")
+        .unwrap()
+        .expect("a reply");
+    serde_json::from_slice(&message).unwrap()
 }

@@ -475,16 +475,58 @@ impl Sessions {
             .map(|_| id)
     }
 
-    /// Names the driven session `id` anew, in its log and its record.
-    pub async fn rename(&self, id: &str, name: &str) -> crate::delegation::Result<()> {
+    /// Names the driven session `id` anew, in its log and its record, as
+    /// `given` by a person or as its agent asks.
+    pub async fn rename(
+        &self,
+        id: &str,
+        name: &str,
+        given: bool,
+    ) -> crate::delegation::Result<()> {
         let log = self.log(id);
         let kept = log.kept.lock().unwrap().clone();
         if let (Some(delegating), Some(kept)) = (&self.delegating, kept) {
-            delegating.rename(kept.id, name.to_string()).await?;
+            delegating.rename(kept.id, name.to_string(), given).await?;
         }
         *log.name.lock().unwrap() = Some(name.to_string());
         self.remember();
         log.tell();
+        Ok(())
+    }
+
+    /// Names the session `id` as a client asks, which is the user's name.
+    async fn renamed(&self, id: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("the name is empty".into());
+        }
+        if self.log(id).started.lock().unwrap().is_none() {
+            return Err(format!("the session {id} was not started on this server"));
+        }
+        self.rename(id, name, true)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Lets go of the session `id`, whose driver ended: its log, what is
+    /// written of it beside the keeper, the keeper's driver and its record.
+    async fn forget(&self, id: &str) -> Result<(), String> {
+        let _turn = self.starting.lock().await;
+        let log = self.log(id);
+        if log.running.load(Ordering::SeqCst) {
+            return Err("the session runs; stop it before it is forgotten".into());
+        }
+        // Another driver started for it would not be this one's.
+        log.generation.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .keeper
+            .done(&Request::Forget {
+                id: format!("{CHILD}{id}"),
+            })
+            .await;
+        self.ended(&log).await;
+        self.logs.lock().unwrap().remove(id);
+        self.remember();
         Ok(())
     }
 
@@ -701,11 +743,19 @@ impl Sessions {
                     };
                     let _ = send(&sender, &reply).await;
                 }
-                SessionRequest::Rename { id: request, .. } => {
-                    let _ = send(&sender, &not_served(request, "rename")).await;
+                SessionRequest::Rename { id: request, name } => {
+                    let reply = match self.renamed(&id, &name).await {
+                        Ok(()) => SessionReply::Done { id: request },
+                        Err(error) => SessionReply::Failed { id: request, error },
+                    };
+                    let _ = send(&sender, &reply).await;
                 }
                 SessionRequest::Forget { id: request } => {
-                    let _ = send(&sender, &not_served(request, "forget")).await;
+                    let reply = match self.forget(&id).await {
+                        Ok(()) => SessionReply::Done { id: request },
+                        Err(error) => SessionReply::Failed { id: request, error },
+                    };
+                    let _ = send(&sender, &reply).await;
                 }
                 SessionRequest::Prompt {
                     id: request,

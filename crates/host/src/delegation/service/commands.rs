@@ -90,7 +90,7 @@ pub(super) async fn rename(
     let label = adroit_model::naming::label_of(&asked.name)
         .ok_or_else(|| Error::new(Code::Invalid, "the name holds no letters or digits"))?;
     if let Some((sessions, driven)) = driven(context, caller) {
-        sessions.rename(&driven, &label).await?;
+        sessions.rename(&driven, &label, false).await?;
         return answer(protocol::Renamed { name: label });
     }
     let terminal = caller
