@@ -26,6 +26,7 @@ mod place;
 mod repository;
 pub(crate) mod sessions;
 mod system;
+mod timeline;
 mod usage;
 
 /// What tells a window an event; it never waits.
@@ -258,5 +259,6 @@ pub fn start(watched: Watched) {
     crate::environment::spawn(github::watch(watched.clone()));
     crate::environment::spawn(repository::watch(watched.clone()));
     crate::environment::spawn(usage::watch(watched.clone()));
+    crate::environment::spawn(timeline::watch(watched.clone()));
     crate::environment::spawn(system::watch(watched));
 }
