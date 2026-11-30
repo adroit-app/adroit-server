@@ -53,7 +53,6 @@ pub struct Session {
     pub home: Option<PathBuf>,
     pub name: String,
     pub cwd: PathBuf,
-    pub terminal: Option<u128>,
     pub conversation: Option<String>,
     pub readiness: Readiness,
     pub started_ms: u64,
@@ -61,14 +60,6 @@ pub struct Session {
     /// The model it was asked to run, none for its profile's own.
     pub model: Option<String>,
     pub permissions: adroit_model::AgentPermissions,
-    /// The terminal host its terminal ran in, none when it never had one or
-    /// ran before Adroit told terminal hosts apart.
-    pub generation: Option<String>,
-    /// Whether it ended with the terminal host it ran in and waits to be
-    /// brought back.
-    pub interrupted: bool,
-    /// The session it was brought back as.
-    pub brought_back_by: Option<SessionId>,
     /// Whether a person gave its name, which its agent then never changes.
     pub name_given: bool,
     /// The code it keeps for as long as its record is kept, handed on to the

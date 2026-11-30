@@ -141,8 +141,9 @@ fn words_passed_on_to_a_session_are_not_passed_on_by_it_until_the_user_writes_th
     let refused = proposed(&mut store, worker, &on).unwrap_err();
     assert_eq!(refused.code, Code::Refused);
     proposed(&mut store, lead, &on).unwrap();
-    store.attach(worker, 7, None).unwrap();
-    store.wrote(7, crate::delegation::now_ms() + 1000).unwrap();
+    store
+        .wrote(worker, crate::delegation::now_ms() + 1000)
+        .unwrap();
     proposed(&mut store, worker, &on).unwrap();
 
     let unknown = to("zzzz".into());

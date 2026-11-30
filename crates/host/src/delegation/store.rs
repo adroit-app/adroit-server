@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use super::{Code, Error, Kind, Message, MessageId, Readiness, Result, Sender, Session, SessionId};
 use crate::settings::Settings;
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// The tables as the first schema made them; a new database is made by it
 /// and then by every step in `MIGRATIONS`, so it ends as one carried forward.
@@ -144,6 +144,14 @@ const MIGRATIONS: &[&str] = &[
      );
      ALTER TABLE messages ADD COLUMN delivered_ms INTEGER;
      ALTER TABLE sessions ADD COLUMN wrote_ms INTEGER;",
+    // Sessions are driven, none in a terminal: one recorded in a terminal
+    // ends, as nothing would end it now, and what told one in a terminal
+    // apart, and what brought one back that a terminal host took, goes.
+    "UPDATE sessions SET ended = 1 WHERE terminal IS NOT NULL;
+     ALTER TABLE sessions DROP COLUMN terminal;
+     ALTER TABLE sessions DROP COLUMN generation;
+     ALTER TABLE sessions DROP COLUMN interrupted;
+     ALTER TABLE sessions DROP COLUMN brought_back_by;",
 ];
 
 /// The most changes of how sessions stand kept: the latest.
@@ -282,7 +290,7 @@ impl Store {
         let token = format!("{}{}", SessionId::new(), SessionId::new());
         if session(&transaction, id)?.is_some() {
             transaction.execute(
-                "UPDATE sessions SET token = ?2, agent = ?3, profile = ?4, home = ?5, name = ?6, cwd = ?7, launch = ?8, readiness = ?9, started_ms = ?10, model = ?11, permissions = ?12, name_given = ?13, ended = 0, interrupted = 0
+                "UPDATE sessions SET token = ?2, agent = ?3, profile = ?4, home = ?5, name = ?6, cwd = ?7, launch = ?8, readiness = ?9, started_ms = ?10, model = ?11, permissions = ?12, name_given = ?13, ended = 0
                  WHERE id = ?1",
                 params![
                     id.to_string(),
@@ -409,23 +417,6 @@ impl Store {
             .transpose()
     }
 
-    /// Records the terminal `id` runs in, and the terminal host that holds it.
-    pub fn attach(
-        &mut self,
-        id: SessionId,
-        terminal: u128,
-        generation: Option<String>,
-    ) -> Result<()> {
-        let changed = self.connection.execute(
-            "UPDATE sessions SET terminal = ?2, generation = ?3 WHERE id = ?1",
-            params![id.to_string(), crate::sessions::hex(terminal), generation],
-        )?;
-        if changed == 0 {
-            return Err(Error::new(Code::NotFound, "the session is unknown"));
-        }
-        Ok(())
-    }
-
     /// Names `id` anew, as given by a person or not.
     pub fn rename(&mut self, id: SessionId, name: &str, given: bool) -> Result<()> {
         let changed = self.connection.execute(
@@ -435,39 +426,6 @@ impl Store {
         if changed == 0 {
             return Err(Error::new(Code::NotFound, "the session is unknown"));
         }
-        Ok(())
-    }
-
-    /// Names anew, as given by a person or not, the session running in
-    /// `terminal`, if one is recorded there.
-    pub fn rename_terminal(&mut self, terminal: u128, name: &str, given: bool) -> Result<()> {
-        self.connection.execute(
-            "UPDATE sessions SET name = ?2, name_given = ?3 WHERE terminal = ?1 AND ended = 0",
-            params![crate::sessions::hex(terminal), name, given],
-        )?;
-        Ok(())
-    }
-
-    /// Lets the agent of `id` name it again: the name it has is kept, as one
-    /// no person gave.
-    pub fn hand_back_name(&mut self, id: SessionId) -> Result<()> {
-        let changed = self.connection.execute(
-            "UPDATE sessions SET name_given = 0 WHERE id = ?1",
-            params![id.to_string()],
-        )?;
-        if changed == 0 {
-            return Err(Error::new(Code::NotFound, "the session is unknown"));
-        }
-        Ok(())
-    }
-
-    /// [`Store::hand_back_name`] for the session running in `terminal`, if
-    /// one is recorded there.
-    pub fn hand_back_name_of_terminal(&mut self, terminal: u128) -> Result<()> {
-        self.connection.execute(
-            "UPDATE sessions SET name_given = 0 WHERE terminal = ?1 AND ended = 0",
-            params![crate::sessions::hex(terminal)],
-        )?;
         Ok(())
     }
 
@@ -509,47 +467,6 @@ impl Store {
             [id.to_string()],
         )?;
         transaction.commit()?;
-        Ok(())
-    }
-
-    /// Records that `id` ended with the terminal host it ran in, to be
-    /// brought back; one that had ended already stays as it ended.
-    pub fn interrupt(&mut self, id: SessionId) -> Result<()> {
-        known(&self.connection, id)?;
-        self.connection.execute(
-            "UPDATE sessions SET ended = 1, interrupted = 1 WHERE id = ?1 AND ended = 0",
-            [id.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// The sessions interrupted and neither brought back nor let go, in the
-    /// order they were registered.
-    pub fn interrupted(&self) -> Result<Vec<Session>> {
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE interrupted = 1 ORDER BY rowid"
-        ))?;
-        let rows = statement.query_map([], read_session)?;
-        rows.map(|row| row.map_err(Error::from).and_then(|row| row))
-            .collect()
-    }
-
-    /// Records that the interrupted `id` was brought back as `by`.
-    pub fn brought_back(&mut self, id: SessionId, by: SessionId) -> Result<()> {
-        self.update(
-            id,
-            "UPDATE sessions SET interrupted = 0, brought_back_by = ?2 WHERE id = ?1",
-            by.to_string(),
-        )
-    }
-
-    /// Records that the interrupted `id` is not to be brought back.
-    pub fn let_go(&mut self, id: SessionId) -> Result<()> {
-        known(&self.connection, id)?;
-        self.connection.execute(
-            "UPDATE sessions SET interrupted = 0 WHERE id = ?1",
-            [id.to_string()],
-        )?;
         Ok(())
     }
 
@@ -683,22 +600,6 @@ impl Store {
             params![from.as_str(), to.as_str(), taken_up],
         )?;
         Ok(())
-    }
-
-    /// [`Store::let_ask`] for the session running in `terminal`.
-    pub fn let_ask_terminal(
-        &mut self,
-        from: &SessionCode,
-        terminal: u128,
-        taken_up: bool,
-    ) -> Result<()> {
-        let to = self
-            .sessions()?
-            .into_iter()
-            .find(|s| s.terminal == Some(terminal) && !s.ended)
-            .ok_or_else(|| Error::new(Code::NotFound, "no session runs there"))?
-            .id;
-        self.let_ask(from, to, taken_up)
     }
 
     /// The sessions that may ask `id` for work or have asked it: the one that
@@ -915,13 +816,13 @@ impl Store {
         Ok(())
     }
 
-    /// Keeps that the user sent what they wrote to the session running in
-    /// `terminal` at `at_ms`.
-    pub fn wrote(&mut self, terminal: u128, at_ms: u64) -> Result<()> {
+    /// Keeps that the user sent what they wrote to the session `id` at
+    /// `at_ms`.
+    pub fn wrote(&mut self, id: SessionId, at_ms: u64) -> Result<()> {
         self.connection.execute(
             "UPDATE sessions SET wrote_ms = MAX(COALESCE(wrote_ms, 0), ?2)
-                 WHERE terminal = ?1 AND ended = 0",
-            params![crate::sessions::hex(terminal), at_ms as i64],
+                 WHERE id = ?1 AND ended = 0",
+            params![id.to_string(), at_ms as i64],
         )?;
         Ok(())
     }
@@ -1164,14 +1065,13 @@ impl Store {
     }
 }
 
-const SESSION_COLUMNS: &str = "id, parent, agent, name, cwd, terminal, conversation, readiness, started_ms, ended, profile, home, model, permissions, generation, interrupted, brought_back_by, name_given, code";
+const SESSION_COLUMNS: &str = "id, parent, agent, name, cwd, conversation, readiness, started_ms, ended, profile, home, model, permissions, name_given, code";
 
 fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Session>> {
     let id: String = row.get("id")?;
     let parent: Option<String> = row.get("parent")?;
     let agent: String = row.get("agent")?;
     let cwd: String = row.get("cwd")?;
-    let terminal: Option<String> = row.get("terminal")?;
     let readiness: String = row.get("readiness")?;
     let started_ms: i64 = row.get("started_ms")?;
     let name = row.get("name")?;
@@ -1181,9 +1081,6 @@ fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Session>> {
     let home: Option<String> = row.get("home")?;
     let model = row.get("model")?;
     let permissions: Option<String> = row.get("permissions")?;
-    let generation = row.get("generation")?;
-    let interrupted = row.get("interrupted")?;
-    let brought_back_by: Option<String> = row.get("brought_back_by")?;
     let name_given = row.get("name_given")?;
     let code: Option<String> = row.get("code")?;
     Ok((|| {
@@ -1201,7 +1098,6 @@ fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Session>> {
             home: home.map(PathBuf::from),
             name,
             cwd: PathBuf::from(cwd),
-            terminal: terminal.as_deref().and_then(crate::sessions::id_of),
             conversation,
             readiness: Readiness::from_key(&readiness)
                 .ok_or_else(|| Error::storage(format!("unknown readiness {readiness}")))?,
@@ -1213,12 +1109,6 @@ fn read_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Session>> {
                 .transpose()
                 .map_err(Error::storage)?
                 .unwrap_or_default(),
-            generation,
-            interrupted,
-            brought_back_by: brought_back_by
-                .map(|by| by.parse())
-                .transpose()
-                .map_err(Error::storage)?,
             name_given,
             code: code
                 .ok_or_else(|| Error::storage("a session has no code"))?
@@ -1417,8 +1307,7 @@ fn draw_code(
     Err(Error::storage("no session code is left to give"))
 }
 
-/// Gives every session recorded before codes were its own, the one brought
-/// back taking the code of the one it was brought back for.
+/// Gives every session recorded before codes were its own.
 fn fill_codes(connection: &mut Connection) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let missing: Vec<String> = {
@@ -1429,17 +1318,7 @@ fn fill_codes(connection: &mut Connection) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?
     };
     for id in missing {
-        let inherited: Option<String> = transaction
-            .query_row(
-                "SELECT code FROM sessions WHERE brought_back_by = ?1 AND code IS NOT NULL",
-                [&id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let code = match inherited {
-            Some(code) => code,
-            None => draw_code(&transaction, SessionCode::random)?.to_string(),
-        };
+        let code = draw_code(&transaction, SessionCode::random)?.to_string();
         transaction.execute(
             "UPDATE sessions SET code = ?2 WHERE id = ?1",
             params![id, code],
@@ -1938,16 +1817,15 @@ mod tests {
             ..new(None, "again")
         };
         let (again, _) = store.register(again).unwrap();
-        store.attach(again, 7, None).unwrap();
         assert!(store.told_through_another(again).unwrap());
 
         let now = crate::delegation::now_ms();
-        store.wrote(8, now + 1000).unwrap();
-        store.wrote(7, now - 60_000).unwrap();
+        store.wrote(from, now + 1000).unwrap();
+        store.wrote(again, now - 60_000).unwrap();
         assert!(store.told_through_another(again).unwrap());
-        store.wrote(7, now + 1000).unwrap();
+        store.wrote(again, now + 1000).unwrap();
         assert!(!store.told_through_another(again).unwrap());
-        store.wrote(7, now).unwrap();
+        store.wrote(again, now).unwrap();
         assert!(!store.told_through_another(again).unwrap());
     }
 
@@ -2397,39 +2275,6 @@ PRAGMA user_version = 1;
     }
 
     #[test]
-    fn a_session_renamed_keeps_its_new_name_and_who_gave_it() {
-        let (_dir, mut store) = store();
-        let id = register(&mut store, None, "fix-tests");
-        store.attach(id, 7, None).unwrap();
-
-        store.rename(id, "テストの修正", false).unwrap();
-        let kept = store.known(id).unwrap();
-        assert_eq!(
-            (kept.name.as_str(), kept.name_given),
-            ("テストの修正", false)
-        );
-
-        store.rename_terminal(7, "fixer", true).unwrap();
-        let kept = store.known(id).unwrap();
-        assert_eq!((kept.name.as_str(), kept.name_given), ("fixer", true));
-        // A terminal no session is recorded in renames nothing.
-        store.rename_terminal(8, "other", true).unwrap();
-    }
-
-    #[test]
-    fn a_name_handed_back_is_kept_as_one_its_agent_may_change() {
-        let (_dir, mut store) = store();
-        let id = register(&mut store, None, "fix-tests");
-        store.attach(id, 7, None).unwrap();
-        store.rename_terminal(7, "fixer", true).unwrap();
-
-        store.hand_back_name(id).unwrap();
-
-        let kept = store.known(id).unwrap();
-        assert_eq!((kept.name.as_str(), kept.name_given), ("fixer", false));
-    }
-
-    #[test]
     fn a_database_from_before_names_were_told_apart_reads_every_name_as_made() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("delegation/state.sqlite3");
@@ -2440,7 +2285,7 @@ PRAGMA user_version = 1;
                 .connection
                 .execute_batch(
                     "DROP INDEX sessions_by_code; ALTER TABLE sessions DROP COLUMN code;
-                     ALTER TABLE sessions DROP COLUMN name_given; DROP TABLE timeline; DROP TABLE standings; DROP TABLE requesters; DROP TABLE relays; ALTER TABLE sessions DROP COLUMN wrote_ms; ALTER TABLE messages DROP COLUMN delivered_ms; ALTER TABLE messages DROP COLUMN outside; PRAGMA user_version = 5;",
+                     ALTER TABLE sessions DROP COLUMN name_given; DROP TABLE timeline; DROP TABLE standings; DROP TABLE requesters; DROP TABLE relays; ALTER TABLE sessions DROP COLUMN wrote_ms; ALTER TABLE messages DROP COLUMN delivered_ms; ALTER TABLE messages DROP COLUMN outside; ALTER TABLE sessions ADD COLUMN terminal TEXT; ALTER TABLE sessions ADD COLUMN generation TEXT; ALTER TABLE sessions ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0; ALTER TABLE sessions ADD COLUMN brought_back_by TEXT; PRAGMA user_version = 5;",
                 )
                 .unwrap();
             id
@@ -2452,61 +2297,33 @@ PRAGMA user_version = 1;
     }
 
     #[test]
-    fn a_session_keeps_the_terminal_host_its_terminal_ran_in() {
-        let (_dir, mut store) = store();
-        let id = register(&mut store, None, "a");
-        store.attach(id, 7, Some("gen-1".into())).unwrap();
+    fn a_database_from_when_sessions_ran_in_terminals_ends_those_and_keeps_the_driven_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delegation/state.sqlite3");
+        let (in_terminal, driven) = {
+            let mut store = Store::open(&path).unwrap();
+            let in_terminal = register(&mut store, None, "in a terminal");
+            let driven = register(&mut store, None, "driven");
+            store
+                .connection
+                .execute_batch(
+                    "ALTER TABLE sessions ADD COLUMN terminal TEXT; ALTER TABLE sessions ADD COLUMN generation TEXT; ALTER TABLE sessions ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0; ALTER TABLE sessions ADD COLUMN brought_back_by TEXT; PRAGMA user_version = 12;",
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE sessions SET terminal = '7' WHERE id = ?1",
+                    [in_terminal.to_string()],
+                )
+                .unwrap();
+            (in_terminal, driven)
+        };
 
-        let kept = store.known(id).unwrap();
-        assert_eq!(kept.terminal, Some(7));
-        assert_eq!(kept.generation.as_deref(), Some("gen-1"));
-    }
+        let store = Store::open(&path).unwrap();
 
-    #[test]
-    fn an_interrupted_session_has_ended_and_waits_to_be_brought_back() {
-        let (_dir, mut store) = store();
-        let (id, token) = store.register(new(None, "a")).unwrap();
-        let other = register(&mut store, None, "b");
-        store.interrupt(id).unwrap();
-        store.end(other).unwrap();
-
-        let kept = store.known(id).unwrap();
-        assert!(kept.ended && kept.interrupted);
-        assert_eq!(store.authenticate(&token).unwrap_err().code, Code::Refused);
-        let waiting: Vec<_> = store
-            .interrupted()
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        assert_eq!(waiting, [id]);
-    }
-
-    #[test]
-    fn a_session_that_already_ended_is_not_interrupted_after() {
-        let (_dir, mut store) = store();
-        let id = register(&mut store, None, "a");
-        store.end(id).unwrap();
-        store.interrupt(id).unwrap();
-
-        assert!(!store.known(id).unwrap().interrupted);
-    }
-
-    #[test]
-    fn an_interrupted_session_brought_back_or_let_go_waits_no_more() {
-        let (_dir, mut store) = store();
-        let back = register(&mut store, None, "back");
-        let gone = register(&mut store, None, "gone");
-        store.interrupt(back).unwrap();
-        store.interrupt(gone).unwrap();
-        let by = register(&mut store, None, "back");
-
-        store.brought_back(back, by).unwrap();
-        store.let_go(gone).unwrap();
-
-        assert!(store.interrupted().unwrap().is_empty());
-        assert_eq!(store.known(back).unwrap().brought_back_by, Some(by));
-        assert!(store.known(gone).unwrap().ended);
+        assert!(store.known(in_terminal).unwrap().ended);
+        assert!(!store.known(driven).unwrap().ended);
     }
 
     #[test]
@@ -2555,41 +2372,6 @@ PRAGMA user_version = 1;
     }
 
     #[test]
-    fn a_database_from_before_sessions_were_interrupted_reads_each_session_as_it_was() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.sqlite3");
-        let id = SessionId::new();
-        {
-            let old = Connection::open(&path).unwrap();
-            old.execute_batch(SCHEMA_1).unwrap();
-            for step in &MIGRATIONS[..3] {
-                old.execute_batch(step).unwrap();
-            }
-            old.pragma_update(None, "user_version", 4).unwrap();
-            old.execute(
-                "INSERT INTO sessions (id, token, agent, name, cwd, launch, terminal, readiness, started_ms, profile)
-                 VALUES (?1, 'token', 'claude', 'old', '/repo', '{}', ?2, 'ready', 1, 'claude')",
-                [id.to_string(), crate::sessions::hex(7)],
-            )
-            .unwrap();
-        }
-
-        let store = Store::open(&path).unwrap();
-
-        store.ensure_current_schema().unwrap();
-        let kept = store.known(id).unwrap();
-        assert_eq!(
-            (kept.terminal, kept.generation, kept.interrupted),
-            (Some(7), None, false)
-        );
-        assert_eq!(
-            (kept.model, kept.permissions),
-            (None, AgentPermissions::Default)
-        );
-        assert!(store.terminals().unwrap().is_empty());
-    }
-
-    #[test]
     fn every_session_is_given_a_code_no_other_session_has() {
         let (_dir, mut store) = store();
         let ids: Vec<_> = (0..200)
@@ -2620,7 +2402,7 @@ PRAGMA user_version = 1;
         let (_dir, mut store) = store();
         let old = register(&mut store, None, "old");
         let code = store.known(old).unwrap().code;
-        store.interrupt(old).unwrap();
+        store.end(old).unwrap();
 
         let (by, _) = store
             .register(NewSession {
@@ -2670,44 +2452,16 @@ PRAGMA user_version = 1;
         let (_dir, mut store) = store();
         let old = register(&mut store, None, "old");
         let code = store.known(old).unwrap().code;
-        store.interrupt(old).unwrap();
+        store.end(old).unwrap();
         let (by, _) = store
             .register(NewSession {
                 code: Some(code.clone()),
                 ..new(None, "old")
             })
             .unwrap();
-        store.brought_back(old, by).unwrap();
 
         assert_eq!(store.by_code(&code).unwrap().map(|s| s.id), Some(by));
         assert_eq!(store.by_code(&"zzzz".parse().unwrap()).unwrap(), None);
-    }
-
-    #[test]
-    fn a_database_from_before_codes_gives_every_session_one_and_a_brought_back_one_its_old_code() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("delegation/state.sqlite3");
-        let (old, by, other) = {
-            let mut store = Store::open(&path).unwrap();
-            let old = register(&mut store, None, "old");
-            store.interrupt(old).unwrap();
-            let by = register(&mut store, None, "old");
-            store.brought_back(old, by).unwrap();
-            let other = register(&mut store, None, "other");
-            store
-                .connection
-                .execute_batch(
-                    "DROP TABLE timeline; DROP TABLE standings; DROP TABLE requesters; DROP TABLE relays; ALTER TABLE sessions DROP COLUMN wrote_ms; ALTER TABLE messages DROP COLUMN delivered_ms; ALTER TABLE messages DROP COLUMN outside; DROP INDEX sessions_by_code; ALTER TABLE sessions DROP COLUMN code; PRAGMA user_version = 6;",
-                )
-                .unwrap();
-            (old, by, other)
-        };
-
-        let store = Store::open(&path).unwrap();
-
-        let code = |id| store.known(id).unwrap().code;
-        assert_eq!(code(old), code(by));
-        assert_ne!(code(old), code(other));
     }
 
     fn entry(at_ms: u64, id: &str) -> Entry {
@@ -2734,25 +2488,5 @@ PRAGMA user_version = 1;
             [entry(2, "b"), entry(1, "a")]
         );
         assert_eq!(store.timeline_of(&two).unwrap(), [entry(1, "x")]);
-    }
-
-    #[test]
-    fn a_session_brought_back_goes_on_with_the_timeline_of_the_one_it_stands_for() {
-        let (_dir, mut store) = store();
-        let old = register(&mut store, None, "old");
-        let code = store.known(old).unwrap().code;
-        store.record_timeline(&code, &entry(1, "a")).unwrap();
-        store.interrupt(old).unwrap();
-
-        let (by, _) = store
-            .register(NewSession {
-                code: Some(code.clone()),
-                ..new(None, "old")
-            })
-            .unwrap();
-        store.brought_back(old, by).unwrap();
-
-        let code = store.known(by).unwrap().code;
-        assert_eq!(store.timeline_of(&code).unwrap(), [entry(1, "a")]);
     }
 }

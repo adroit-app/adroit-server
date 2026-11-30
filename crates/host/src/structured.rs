@@ -813,6 +813,14 @@ impl Sessions {
                         | SessionRequest::Stop { id } => id.clone(),
                         _ => unreachable!("matched above"),
                     };
+                    let kept = log.kept.lock().unwrap().clone();
+                    if let (SessionRequest::Prompt { .. }, Some(delegating), Some(kept)) =
+                        (&request, &self.delegating, kept)
+                    {
+                        // What a client prompts is the user's, which words
+                        // passed on to the session no longer stand for.
+                        delegating.wrote(kept.id).await;
+                    }
                     if let Err(error) = self.ask_driver(&id, &request).await {
                         let failed = SessionReply::Failed {
                             id: request_id,

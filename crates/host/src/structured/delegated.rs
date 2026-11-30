@@ -306,6 +306,14 @@ impl Delegating {
         .await
     }
 
+    /// Records that the user wrote to the session `id` now.
+    pub async fn wrote(&self, id: SessionId) {
+        let now = crate::delegation::now_ms();
+        if let Err(error) = with_store(&self.root, move |store| store.wrote(id, now)).await {
+            tracing::warn!(%id, %error, "cannot record that the user wrote to a session");
+        }
+    }
+
     /// Records that `message` reached its recipient's agent.
     pub async fn delivered(&self, message: MessageId) -> crate::delegation::Result<()> {
         with_store(&self.root, move |store| store.delivered(message)).await
