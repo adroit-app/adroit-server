@@ -7,34 +7,26 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use adroit_model::{Session, TerminalSession};
+use adroit_model::TerminalSession;
 use adroit_protocol::{Change, Event, Sight};
 use tokio::sync::watch;
 
 use crate::work::{Host, Seen, Sent, WindowId};
 
-pub(crate) mod behind;
 mod commands;
 mod config;
-mod context;
-mod conversation;
 mod entries;
 mod github;
 mod history;
-pub(crate) mod hold;
 mod marks;
 mod offers;
 mod owners;
 mod past;
 mod place;
-mod processes;
 mod repository;
 pub(crate) mod sessions;
 mod system;
-mod timeline;
 mod usage;
-
-pub use sessions::read_sessions;
 
 /// What tells a window an event; it never waits.
 pub type Outbox = Arc<dyn Fn(WindowId, Event) + Send + Sync>;
@@ -218,40 +210,13 @@ fn distinct<T: PartialEq>(sights: &[Sight], part: impl Fn(&Sight) -> Option<T>) 
     found
 }
 
-/// Each session a window whose sight `wants` takes shows, once, with
-/// whether one of the windows showing it is on its overview.
-fn shown_sessions(seen: &[Seen], wants: impl Fn(&Sight) -> bool) -> Vec<(Session, bool)> {
-    let mut found: Vec<(Session, bool)> = Vec::new();
-    for s in seen.iter().filter(|s| wants(&s.sight)) {
-        let Some(session) = &s.session else {
-            continue;
-        };
-        match found.iter_mut().find(|(f, _)| f.id == session.id) {
-            Some((_, overview)) => *overview |= s.sight.overview,
-            None => found.push((session.clone(), s.sight.overview)),
-        }
-    }
-    found
-}
-
 /// The context to ask `agent` in the login kept in `home`, none for its own
-/// environment, through: a shown session's, as it was started, when one runs
-/// there; else that of a profile the settings in force run there; none when
-/// no profile does.
-async fn asked_in(
-    seen: &[Seen],
+/// environment, through: that of a profile the settings in force run there;
+/// none when no profile does.
+fn asked_in(
     agent: adroit_model::Agent,
     home: Option<&std::path::Path>,
 ) -> Option<adroit_agents::AgentContext> {
-    let shown = seen
-        .iter()
-        .filter_map(|s| s.session.as_ref())
-        .filter(|s| s.agent == agent && s.home.as_deref() == home);
-    for session in shown {
-        if let Ok(context) = crate::programs::of_session(session).await {
-            return Some(context);
-        }
-    }
     crate::programs::logins(&crate::settings::current())
         .into_iter()
         .find(|c| c.agent() == agent && c.home.as_deref() == home)
@@ -292,10 +257,6 @@ pub fn start(watched: Watched) {
     crate::environment::spawn(entries::watch(watched.clone()));
     crate::environment::spawn(github::watch(watched.clone()));
     crate::environment::spawn(repository::watch(watched.clone()));
-    crate::environment::spawn(conversation::watch(watched.clone()));
-    crate::environment::spawn(context::watch(watched.clone()));
     crate::environment::spawn(usage::watch(watched.clone()));
-    crate::environment::spawn(processes::watch(watched.clone()));
-    crate::environment::spawn(timeline::watch(watched.clone()));
     crate::environment::spawn(system::watch(watched));
 }

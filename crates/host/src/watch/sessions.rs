@@ -1,11 +1,12 @@
-//! The sessions and terminals there are, placed by what git says of where
-//! each runs, listed every two seconds or as soon as a window asks.
+//! The terminals there are and the folders driven sessions run in, placed by
+//! what git says of each, listed every two seconds or as soon as a window
+//! asks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use adroit_model::{Session, State, TerminalSession, Tree, Worktree, build};
+use adroit_model::{Session, TerminalSession, Tree, Worktree, build};
 use adroit_protocol::{Listed, TreeChange};
 use adroit_term::Daemon;
 
@@ -19,8 +20,7 @@ const WORKTREE_TTL: Duration = Duration::from_secs(15);
 /// How long git is waited for, on a directory or a repository.
 const GIT: Duration = Duration::from_secs(10);
 
-/// How long reading the sessions is waited for: longer than an agent is
-/// given to list its own.
+/// How long reading the terminals is waited for.
 const READING: Duration = Duration::from_secs(60);
 
 pub(super) async fn watch(mut watched: Watched) {
@@ -34,7 +34,7 @@ pub(super) async fn watch(mut watched: Watched) {
         let read = {
             let daemon = daemon.clone();
             within(READING, async move {
-                let read = read_sessions(&daemon, &BTreeMap::new()).await?;
+                let read = read_terminals(&daemon).await?;
                 // Listed all the same when the store cannot be read: what
                 // waits is only offered.
                 let interrupted = crate::restore::waiting(&daemon).await.unwrap_or_default();
@@ -46,11 +46,10 @@ pub(super) async fn watch(mut watched: Watched) {
         };
         match read.await {
             Ok((read, interrupted, relays)) => {
-                let Read {
-                    sessions,
-                    terminals,
-                    silent,
-                } = read;
+                let terminals = read;
+                // Agents run as driven sessions, which the terminal host
+                // holds none of.
+                let sessions: Vec<Session> = Vec::new();
                 let mut kept = kept_workspaces();
                 let driven = crate::structured::running_dirs(&crate::delegation::app::root());
                 let mut asked: Vec<PathBuf> = kept.iter().chain(&driven).cloned().collect();
@@ -89,9 +88,7 @@ pub(super) async fn watch(mut watched: Watched) {
                         relays: relays.clone(),
                     }),
                 };
-                watched.record([TreeChange::Failing {
-                    error: unanswered(&silent),
-                }]);
+                watched.record([TreeChange::Failing { error: None }]);
                 // Each window lists every worktree git knows, or only those
                 // where something runs, as it asks.
                 watched.record_to([listing(&[])], |s| !s.tree.every_worktree);
@@ -111,6 +108,19 @@ pub(super) async fn watch(mut watched: Watched) {
             lists.clear();
         }
     }
+}
+
+/// The terminals the terminal host runs for this environment.
+async fn read_terminals(daemon: &Daemon) -> Result<Vec<TerminalSession>, String> {
+    let kept = daemon.sessions().await.map_err(|e| e.to_string())?;
+    Ok(kept
+        .iter()
+        .filter(|s| crate::environment::owns(&s.tags))
+        .filter_map(|s| match sessions::read(s) {
+            Some(Kept::Terminal(terminal)) => Some(terminal),
+            _ => None,
+        })
+        .collect())
 }
 
 /// What `reading` reads, or why not: it panicked or took longer than
@@ -292,238 +302,9 @@ async fn worktrees(
         .collect()
 }
 
-/// The sessions and terminals there are.
-pub struct Read {
-    pub sessions: Vec<Session>,
-    pub terminals: Vec<TerminalSession>,
-    /// The agents that did not answer, which the list does without.
-    pub silent: BTreeSet<&'static str>,
-}
-
-/// What is said of the agents in `silent`, none when there are none.
-fn unanswered(silent: &BTreeSet<&'static str>) -> Option<String> {
-    let names: Vec<&str> = silent.iter().copied().collect();
-    (!names.is_empty()).then(|| {
-        format!(
-            "{} gave no answer on this machine; it may not be able to start there",
-            names.join(", ")
-        )
-    })
-}
-
-/// Every session to list, those the daemon runs for adroit, with the
-/// terminals.
-pub async fn read_sessions(daemon: &Daemon, inputs: &BTreeMap<u128, u64>) -> Result<Read, String> {
-    let kept = daemon.sessions().await.map_err(|e| e.to_string())?;
-    let (mut own, mut kept_shells) = (Vec::new(), Vec::new());
-    let mut learned = Vec::new();
-    for s in kept.iter().filter(|s| crate::environment::owns(&s.tags)) {
-        match sessions::read(s) {
-            Some(Kept::Agent(mut c)) => {
-                if sessions::earlier_connection(s).is_some()
-                    && let Some(record) = c.delegation
-                    && let Ok(Some(Some(home))) =
-                        crate::delegation::app::home_of(&crate::delegation::app::root(), record)
-                            .await
-                {
-                    // Named on the session from now on, as its record has it.
-                    learned.push((s.id, sessions::HOME, home.to_string_lossy().into_owned()));
-                    c.home = Some(home);
-                }
-                if let Some(at) = inputs.get(&s.id)
-                    && let Some(tag) = sessions::note_input(&mut c, *at)
-                {
-                    learned.push(tag);
-                }
-                let adapter = adroit_agents::adapter(c.agent);
-                if let Some(title) = &s.title
-                    && let Some(tag) = sessions::follow_title(&mut c, title)
-                {
-                    learned.push(tag);
-                }
-                let reported = s.status.is_some();
-                let screen = match !reported || reads_past(&c.state) {
-                    true => tokio::time::timeout(Duration::from_millis(300), daemon.visible(s.id))
-                        .await
-                        .ok()
-                        .and_then(Result::ok),
-                    false => None,
-                };
-                let state = match reported {
-                    true => {
-                        super::hold::settled(s.id, None);
-                        let seen = screen
-                            .as_ref()
-                            .and_then(|screen| past_report(&c.state, adapter, screen));
-                        match seen {
-                            Some(seen) => Some(seen),
-                            None if ended(&c.state) => {
-                                behind(&c.state, super::behind::running(s.id, &c).await)
-                            }
-                            None => None,
-                        }
-                    }
-                    false => super::hold::settled(
-                        s.id,
-                        screen.map(|screen| adapter.judge_state(&screen)).as_ref(),
-                    ),
-                };
-                if let Some(state) = state {
-                    c.state = state;
-                    // What the program said went with the report set aside.
-                    c.status_message = None;
-                }
-                // Named as the settings it started with call its profile,
-                // which the settings now may hold no more.
-                if let Ok(context) = crate::programs::of_session(&c).await {
-                    c.profile_name = context.profile_name;
-                }
-                own.push(c);
-            }
-            Some(Kept::Terminal(sh)) => kept_shells.push(sh),
-            None => {}
-        }
-    }
-    let ids: Vec<u128> = kept.iter().map(|s| s.id).collect();
-    super::hold::keep_only(&ids);
-    super::behind::keep_only(&ids);
-    // Without Claude Code, or with a listing it cannot give, nothing is
-    // learned; the sessions are listed all the same.
-    // Each login lists the sessions running in it alone, so each is asked as
-    // a session of it was started and read against those.
-    let logins = logins_of(
-        &own,
-        |s| async move { crate::programs::of_session(&s).await },
-    )
-    .await;
-    // All at once: in turn, every login that does not answer would hold the
-    // list back by its wait.
-    let mut silent = BTreeSet::new();
-    let mut asking = tokio::task::JoinSet::new();
-    for (agent, home, context) in logins {
-        let listed = adroit_agents::adapter(agent).list_sessions(context);
-        asking.spawn(async move { (agent, home, listed.await) });
-    }
-    while let Some(asked) = asking.join_next().await {
-        let Ok((agent, home, listed)) = asked else {
-            continue;
-        };
-        if listed == Err(adroit_agents::Unlisted::Unanswered) {
-            silent.insert(agent.label());
-        }
-        let listed = listed.unwrap_or_default();
-        let adapter = adroit_agents::adapter(agent);
-        let ours = |s: &Session| s.agent == agent && s.home == home;
-        let mut these: Vec<Session> = own.iter().filter(|s| ours(s)).cloned().collect();
-        let tags = adapter.follow(&mut these, listed);
-        learned.extend(tags.into_iter().map(sessions::learned_tag));
-        let mut followed = these.into_iter();
-        for s in own.iter_mut().filter(|s| ours(s)) {
-            if let Some(next) = followed.next() {
-                *s = next;
-            }
-        }
-    }
-    // Kept on the session, so a window opened later follows it too; one not
-    // kept is learned again on the next read.
-    for (id, key, value) in learned {
-        let held = kept
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| adroit_term::tags::holding(&s.tags, key))
-            .unwrap_or_default();
-        let _ = daemon
-            .tag(id, adroit_term::tags::tagged(key, &value), held)
-            .await;
-    }
-    Ok(Read {
-        sessions: own,
-        terminals: kept_shells,
-        silent,
-    })
-}
-
-/// Whether the screen of a session whose program reports `reported` is read
-/// for what the report may not tell, as [`past_report`] takes it.
-pub(crate) fn reads_past(reported: &State) -> bool {
-    matches!(reported, State::Working | State::Done | State::Idle)
-}
-
-/// What a session whose program reports `reported` stands as, now that its
-/// screen reads as `seen`; none when the report stands, as
-/// [`past_report`] tells.
-pub(crate) fn past(reported: &State, seen: State) -> Option<State> {
-    match (reported, &seen) {
-        (State::Working, State::Waiting(_)) => Some(seen),
-        (reported, State::Background) if ended(reported) => Some(seen),
-        _ => None,
-    }
-}
-
-/// What a session whose program reports `reported` stands as while a
-/// subagent it started is `running` or not; none when the report stands.
-pub(crate) fn behind(reported: &State, running: bool) -> Option<State> {
-    (running && ended(reported)).then_some(State::Background)
-}
-
-/// Whether `reported` says the session's turn ended, which work it started
-/// may still run behind.
-pub(crate) fn ended(reported: &State) -> bool {
-    matches!(reported, State::Done | State::Idle)
-}
-
-/// How a session stands whose program reports `reported`, when `adapter`
-/// reads on its `screen` what the report does not tell: a request that waits
-/// on the user while the report says it works, as a report of working that
-/// the program never followed up would hide the request; or work still
-/// running behind a turn the report says ended, which brings the session
-/// back once it ends. A dialog the user opened, such as a picker, asks
-/// nothing of them and leaves the report standing.
-fn past_report(
-    reported: &State,
-    adapter: &dyn adroit_agents::AgentAdapter,
-    screen: &[String],
-) -> Option<State> {
-    past(reported, adapter.screen_state(screen)?)
-}
-
-/// Each agent and login `own` has sessions in, with the context the
-/// first of those sessions `of` tells one for runs in, tried in turn; one whose sessions
-/// tell none is left out.
-async fn logins_of<F, Fut>(
-    own: &[Session],
-    of: F,
-) -> Vec<(
-    adroit_model::Agent,
-    Option<PathBuf>,
-    adroit_agents::AgentContext,
-)>
-where
-    F: Fn(Session) -> Fut,
-    Fut: std::future::Future<Output = Result<adroit_agents::AgentContext, String>>,
-{
-    let mut out: Vec<(
-        adroit_model::Agent,
-        Option<PathBuf>,
-        adroit_agents::AgentContext,
-    )> = Vec::new();
-    for s in own {
-        if out
-            .iter()
-            .any(|(agent, home, _)| *agent == s.agent && *home == s.home)
-        {
-            continue;
-        }
-        if let Ok(context) = of(s.clone()).await {
-            out.push((s.agent, s.home.clone(), context));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use adroit_model::Agent;
+
     use adroit_model::testing::{session, shell, tree};
 
     use super::*;
@@ -535,13 +316,6 @@ mod tests {
         let stuck = within(SOON, std::future::pending::<Result<(), String>>()).await;
         assert!(stuck.unwrap_err().contains("no answer"));
         assert_eq!(within(SOON, async { Ok(1) }).await, Ok(1));
-    }
-
-    #[test]
-    fn an_agent_that_gives_no_answer_is_named_and_none_is_when_all_answer() {
-        assert_eq!(unanswered(&BTreeSet::new()), None);
-        let said = unanswered(&BTreeSet::from(["Claude Code"])).unwrap();
-        assert!(said.contains("Claude Code"), "{said}");
     }
 
     #[tokio::test]
@@ -625,138 +399,6 @@ mod tests {
                 .iter()
                 .any(|ws| ws.root == std::path::Path::new("/notes")),
             "{t:?}"
-        );
-    }
-
-    fn screen(name: &str) -> Vec<String> {
-        let path = format!(
-            "{}/../agents/tests/screens/{name}.txt",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{path}: {e}"))
-            .lines()
-            .map(String::from)
-            .collect()
-    }
-
-    #[test]
-    fn a_request_on_screen_wins_over_a_report_of_working() {
-        let on = |agent: Agent, name: &str| {
-            past_report(
-                &State::Working,
-                adroit_agents::adapter(agent),
-                &screen(name),
-            )
-        };
-        assert!(
-            matches!(
-                on(Agent::OpenCode, "opencode-permission"),
-                Some(State::Waiting(_))
-            ),
-            "{:?}",
-            on(Agent::OpenCode, "opencode-permission")
-        );
-        assert_eq!(on(Agent::OpenCode, "opencode-working"), None);
-        assert_eq!(on(Agent::Claude, "working"), None);
-    }
-
-    #[test]
-    fn a_picker_the_user_opened_while_the_agent_works_leaves_it_working() {
-        let claude = adroit_agents::adapter(Agent::Claude);
-        assert_eq!(
-            past_report(&State::Working, claude, &screen("model-while-working")),
-            None
-        );
-    }
-
-    #[test]
-    fn a_request_on_screen_wins_over_no_report_but_working() {
-        let opencode = adroit_agents::adapter(Agent::OpenCode);
-        for reported in [State::Idle, State::Done, State::Failed] {
-            assert_eq!(
-                past_report(&reported, opencode, &screen("opencode-permission")),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn a_finished_turn_with_work_running_behind_it_stands_in_the_background() {
-        let claude = adroit_agents::adapter(Agent::Claude);
-        for reported in [State::Done, State::Idle] {
-            assert_eq!(
-                past_report(&reported, claude, &screen("background-work")),
-                Some(State::Background),
-                "{reported:?}"
-            );
-            assert_eq!(
-                past_report(&reported, claude, &screen("after-a-reply")),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn work_running_behind_neither_a_working_turn_nor_a_failure_changes_it() {
-        let claude = adroit_agents::adapter(Agent::Claude);
-        for reported in [State::Working, State::Failed] {
-            assert_eq!(
-                past_report(&reported, claude, &screen("background-work")),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn a_subagent_running_behind_a_finished_turn_stands_it_in_the_background() {
-        assert_eq!(behind(&State::Done, true), Some(State::Background));
-        assert_eq!(behind(&State::Idle, true), Some(State::Background));
-        assert_eq!(behind(&State::Done, false), None);
-        assert_eq!(behind(&State::Working, true), None);
-        assert_eq!(behind(&State::Failed, true), None);
-        assert_eq!(
-            behind(&State::Waiting(adroit_model::Wait::Input), true),
-            None
-        );
-    }
-
-    #[test]
-    fn the_screen_is_read_past_a_report_of_working_done_or_idle_alone() {
-        assert!(reads_past(&State::Working));
-        assert!(reads_past(&State::Done));
-        assert!(reads_past(&State::Idle));
-        assert!(!reads_past(&State::Failed));
-        assert!(!reads_past(&State::Waiting(adroit_model::Wait::Input)));
-    }
-
-    #[tokio::test]
-    async fn a_login_is_asked_through_the_first_of_its_sessions_whose_context_is_known() {
-        let own = [
-            session("lost").profile("claude-work", Some("/w")).build(),
-            session("kept").profile("claude-work", Some("/w")).build(),
-            session("other").profile("claude-work", Some("/w")).build(),
-            session("mine").build(),
-        ];
-        let of = |s: Session| async move {
-            match s.name != "lost" {
-                true => Ok(adroit_agents::AgentContext {
-                    shell: s.name,
-                    ..adroit_agents::AgentContext::builtin(Agent::Claude)
-                }),
-                false => Err("no record".to_string()),
-            }
-        };
-
-        let asked: Vec<(Option<PathBuf>, String)> = logins_of(&own, of)
-            .await
-            .into_iter()
-            .map(|(_, home, context)| (home, context.shell))
-            .collect();
-
-        assert_eq!(
-            asked,
-            [(Some("/w".into()), "kept".into()), (None, "mine".into())]
         );
     }
 }

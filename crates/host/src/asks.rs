@@ -467,12 +467,9 @@ mod tests {
                 "{whole:?}"
             );
         }
-        for relative in [
-            &["terminal", "start", "--program", "shell", "--dir", "src"][..],
-        ] {
-            let refused = remote_cwd(&args(relative), home).unwrap_err();
-            assert!(refused.contains("whole"), "{relative:?}: {refused}");
-        }
+        let relative = ["terminal", "start", "--program", "shell", "--dir", "src"];
+        let refused = remote_cwd(&args(&relative), home).unwrap_err();
+        assert!(refused.contains("whole"), "{relative:?}: {refused}");
     }
 
     #[tokio::test]

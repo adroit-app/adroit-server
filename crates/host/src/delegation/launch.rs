@@ -14,25 +14,17 @@ pub const ROOT_ENV: &str = "ADROIT_DELEGATION_ROOT";
 /// The tools of adroit's MCP server, as an agent's tool lists name them.
 pub const TOOLS: &str = "mcp__adroit__*";
 
-/// The session tag holding the session's own identity.
-pub const SESSION_TAG: &str = "adroit.session";
 /// The session tag holding the identity of the session that opened it.
 pub const PARENT_TAG: &str = "adroit.parent";
 /// The session tag set on a session or terminal the window opens as it
 /// appears: one started on request, unless asked to stay in the background.
 pub const SHOW_TAG: &str = "adroit.show";
-/// The session tag holding the code the session keeps.
-pub const CODE_TAG: &str = "adroit.code";
 
 #[derive(Clone)]
 pub struct Delegation {
     pub id: SessionId,
     pub parent: Option<SessionId>,
     pub root: PathBuf,
-    /// Whether the window opens it as it appears.
-    pub show: bool,
-    /// The code its record keeps.
-    pub code: Option<adroit_model::SessionCode>,
     token: String,
 }
 
@@ -43,8 +35,6 @@ impl fmt::Debug for Delegation {
             .field("id", &self.id)
             .field("parent", &self.parent)
             .field("root", &self.root)
-            .field("show", &self.show)
-            .field("code", &self.code)
             .field("token", &"[redacted]")
             .finish()
     }
@@ -56,8 +46,6 @@ impl Delegation {
             id,
             parent,
             root,
-            show: false,
-            code: None,
             token,
         }
     }
@@ -110,20 +98,6 @@ impl Delegation {
             (TOKEN_ENV.into(), self.token.clone()),
             (ROOT_ENV.into(), self.root.to_string_lossy().into_owned()),
         ]
-    }
-
-    pub fn tags(&self) -> Vec<String> {
-        let mut tags = adroit_term::tags::tagged(SESSION_TAG, &self.id.to_string());
-        if let Some(parent) = self.parent {
-            tags.extend(adroit_term::tags::tagged(PARENT_TAG, &parent.to_string()));
-        }
-        if self.show {
-            tags.extend(adroit_term::tags::tagged(SHOW_TAG, "1"));
-        }
-        if let Some(code) = &self.code {
-            tags.extend(adroit_term::tags::tagged(CODE_TAG, code.as_str()));
-        }
-        tags
     }
 }
 
@@ -273,15 +247,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_to_open_in_the_window_is_tagged_so_and_no_other_is() {
-        let mut shown = delegation(Some(SessionId::new()));
-        shown.show = true;
-        assert!(adroit_term::tags::value(&shown.tags(), SHOW_TAG).is_some());
-        let listed = delegation(Some(SessionId::new()));
-        assert_eq!(adroit_term::tags::value(&listed.tags(), SHOW_TAG), None);
-    }
-
-    #[test]
     fn a_scratch_session_is_told_to_hand_project_work_to_a_session_in_that_project() {
         let told = instructions(Path::new("/bin/adroit"), true);
         assert!(told.contains("scratch folder"), "{told}");
@@ -289,21 +254,6 @@ mod tests {
         assert!(told.contains("Do your work yourself"), "{told}");
         let elsewhere = instructions(Path::new("/bin/adroit"), false);
         assert!(!elsewhere.contains("scratch folder"), "{elsewhere}");
-    }
-
-    #[test]
-    fn a_session_opened_by_another_is_tagged_with_the_session_that_opened_it() {
-        let parent = SessionId::new();
-        let started = delegation(Some(parent));
-        let tags = started.tags();
-        assert_eq!(
-            adroit_term::tags::value(&tags, PARENT_TAG),
-            Some(parent.to_string())
-        );
-        assert_eq!(
-            adroit_term::tags::value(&delegation(None).tags(), PARENT_TAG),
-            None
-        );
     }
 
     #[test]

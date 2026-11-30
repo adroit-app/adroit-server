@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use std::path::PathBuf;
 
-use adroit_model::{Agent, Session, TerminalProgram, TerminalSession};
+use adroit_model::{Agent, TerminalProgram, TerminalSession};
 use adroit_protocol::{
     AgentFacts, AgentsWork, Change, ConfigWork, DetailsChange, DetailsWork, Event, PastChange,
     PickChange, PlaceChange, PromptChange, RepositoryRead, Request, SPOKEN, Sight, TreeChange,
@@ -103,11 +103,10 @@ pub struct HistoryAsk {
     pub project: PathBuf,
 }
 
-/// What a window shows, with the session it shows as the host lists it.
+/// What a window shows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Seen {
     pub sight: Sight,
-    pub session: Option<Session>,
 }
 
 /// What the host holds for one window: the work as that window was sent
@@ -344,9 +343,8 @@ impl Host {
     /// its work, and from the host's once no window shows it.
     fn watch(&mut self, window: WindowId, sight: Sight) -> Vec<Sent> {
         let before = self.terminals_shown();
-        let session = self.listed(sight.session.as_deref());
         let shown = self.shown(window);
-        shown.seen = Seen { sight, session };
+        shown.seen = Seen { sight };
         let left = left(&shown.work, &[&shown.seen.sight]);
         let sent = self.patch_window(window, left).into_iter().collect();
         self.quit_unshown(&before);
@@ -395,28 +393,6 @@ impl Host {
         let sights: Vec<&Sight> = self.windows.values().map(|s| &s.seen.sight).collect();
         let left = left(&self.work, &sights);
         self.patch_shared(left);
-    }
-
-    /// The session listed by `id`.
-    fn listed(&self, id: Option<&str>) -> Option<Session> {
-        let id = id?;
-        self.work
-            .tree()
-            .sessions()
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
-    }
-
-    /// The sessions listed whose ids are among `ids`.
-    pub(crate) fn listed_among(&self, ids: &BTreeSet<String>) -> Vec<Session> {
-        self.work
-            .tree()
-            .sessions()
-            .iter()
-            .filter(|s| ids.contains(&s.id))
-            .cloned()
-            .collect()
     }
 
     /// The window `window` opened `terminal`, which every window sees in
@@ -516,16 +492,8 @@ impl Host {
         self.patch_window(window, changes.into_iter().map(Into::into).collect())
     }
 
-    /// The session each window shows, as the sessions are listed now.
+    /// What every window shows, told again as the work is listed anew.
     fn relisted(&mut self) {
-        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
-        for id in ids {
-            let shows = self.windows[&id].seen.sight.session.clone();
-            let session = self.listed(shows.as_deref());
-            if let Some(shown) = self.windows.get_mut(&id) {
-                shown.seen.session = session;
-            }
-        }
         self.publish();
     }
 

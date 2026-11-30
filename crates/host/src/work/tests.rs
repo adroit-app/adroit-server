@@ -696,33 +696,6 @@ fn a_terminal_the_window_opens_or_closes_is_placed_at_once() {
     assert!(host.work().tree().terminals().is_empty());
 }
 
-#[test]
-fn the_watchers_read_the_session_shown_as_the_host_lists_it() {
-    let mut host = Host::default();
-    let seen = host.seen();
-    let listing = |session_id: &str| TreeChange::Listed {
-        listed: Box::new(
-            listed()
-                .session(session("a").session_id(session_id))
-                .build(),
-        ),
-    };
-    host.on(watch(Some("a"), None));
-    assert_eq!(seen.borrow()[0].session, None, "not listed yet");
-    host.read([listing("first")]);
-    let conversation = || {
-        seen.borrow()[0]
-            .session
-            .as_ref()
-            .map(|s| s.session_id.clone())
-    };
-    assert_eq!(conversation().as_deref(), Some("first"));
-    host.read([listing("resumed")]);
-    assert_eq!(conversation().as_deref(), Some("resumed"));
-    host.on(watch(None, None));
-    assert_eq!(seen.borrow()[0].session, None);
-}
-
 fn picking(listed: &[&str]) -> Request {
     Request::Watch(Box::new(Sight {
         pick: Some(PickSight {

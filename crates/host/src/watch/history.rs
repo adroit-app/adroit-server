@@ -12,7 +12,7 @@ use crate::work::HistoryAsk;
 pub(super) async fn watch(watched: Watched, mut asks: UnboundedReceiver<HistoryAsk>) {
     while let Some(ask) = asks.recv().await {
         let project = ask.project.clone();
-        let context = super::asked_in(&watched.seen(), ask.agent, ask.home.as_deref()).await;
+        let context = super::asked_in(ask.agent, ask.home.as_deref());
         // An agent's history can run to megabytes: not on a runtime thread.
         let sent = crate::environment::spawn_blocking(move || match context {
             Some(context) => {

@@ -45,17 +45,14 @@ pub(super) async fn delete_login(profile: &ProfileId) -> Result<Answer, String> 
         ));
     }
     unused_by_profiles(found, &settings)?;
-    let kept = daemon::daemon()
-        .sessions()
-        .await
-        .map_err(|e| e.to_string())?;
-    let running: Vec<adroit_model::Session> = kept
-        .iter()
-        .filter_map(|s| match sessions::read_any_environment(s) {
-            Some(sessions::Kept::Agent(session)) => Some(session),
-            _ => None,
-        })
-        .collect();
+    // Every environment's records, as their sessions may run in any login.
+    let running: Vec<crate::delegation::Session> =
+        crate::delegation::app::sessions(&crate::delegation::app::root())
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|s| !s.ended)
+            .collect();
     unused(found.label(), &home, &running)?;
     match tokio::fs::remove_dir_all(&home).await {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -70,9 +67,9 @@ pub(super) async fn delete_login(profile: &ProfileId) -> Result<Answer, String> 
 fn unused(
     name: &str,
     home: &std::path::Path,
-    running: &[adroit_model::Session],
+    running: &[crate::delegation::Session],
 ) -> Result<(), String> {
-    let using: Vec<&str> = running
+    let using: Vec<String> = running
         .iter()
         .filter(|s| {
             s.home
@@ -80,8 +77,8 @@ fn unused(
                 .is_some_and(|other| overlapping_logins(home, other))
         })
         .map(|s| match s.name.trim() {
-            "" => s.id.as_str(),
-            named => named,
+            "" => s.code.as_str().to_string(),
+            named => named.to_string(),
         })
         .collect();
     if using.is_empty() {
@@ -198,7 +195,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn deleting_a_login_preserves_running_logins_nested_under_it_or_reached_by_an_alias() {
-        use adroit_model::testing::session;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("work");
         let nested = home.join("other");
@@ -206,9 +202,7 @@ mod tests {
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&nested, &alias).unwrap();
         for path in [&nested, &alias] {
-            let running = [session("a")
-                .profile("other", Some(path.to_str().unwrap()))
-                .build()];
+            let running = [crate::testing::record("a").home(path.as_path()).build()];
             assert!(unused("Work", &home, &running).is_err(), "{path:?}");
         }
     }
@@ -247,20 +241,11 @@ mod tests {
 
     #[test]
     fn a_login_s_folder_is_not_deleted_while_sessions_run_in_it_and_says_which() {
-        use adroit_model::testing::session;
+        use crate::testing::record;
         let home = std::path::Path::new("/d/adroit/profiles/work");
-        let elsewhere = [
-            session("a")
-                .name("fix")
-                .profile("work", Some("/d/x"))
-                .build(),
-            session("b").name("fix").profile("claude", None).build(),
-        ];
+        let elsewhere = [record("fix").home("/d/x").build(), record("fix").build()];
         assert_eq!(unused("Work", home, &elsewhere), Ok(()));
-        let one = [session("a")
-            .name("fix")
-            .profile("work", Some("/d/adroit/profiles/work"))
-            .build()];
+        let one = [record("fix").home("/d/adroit/profiles/work").build()];
         assert_eq!(
             unused("Work", home, &one),
             Err(
@@ -270,14 +255,14 @@ mod tests {
         );
         let two = [
             one[0].clone(),
-            session("0c")
-                .name(" ")
-                .profile("old", Some("/d/adroit/profiles/work"))
-                .build(),
+            record(" ").home("/d/adroit/profiles/work").build(),
         ];
+        let code = two[1].code.as_str().to_string();
         assert_eq!(
             unused("Work", home, &two),
-            Err("fix, 0c run in /d/adroit/profiles/work; end them, or delete Work without its folder".into())
+            Err(format!(
+                "fix, {code} run in /d/adroit/profiles/work; end them, or delete Work without its folder"
+            ))
         );
     }
 }

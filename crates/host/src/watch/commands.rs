@@ -79,7 +79,7 @@ fn ask(watched: &Watched, caches: &Caches, sight: CommandsSight) {
     }
     let (watched, caches) = (watched.clone(), caches.clone());
     crate::environment::spawn(async move {
-        let got = match super::asked_in(&watched.seen(), sight.agent, sight.home.as_deref()).await {
+        let got = match super::asked_in(sight.agent, sight.home.as_deref()) {
             Some(context) => adapter.commands(context, sight.dir.clone()).await,
             None => None,
         };

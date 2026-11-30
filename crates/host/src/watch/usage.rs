@@ -26,17 +26,14 @@ pub(super) async fn watch(mut watched: Watched) {
         for account in shown {
             let held = fresh.entry(account.clone()).or_default();
             if held.want(Instant::now()) {
-                let got =
-                    match super::asked_in(&watched.seen(), account.agent, account.home.as_deref())
-                        .await
-                    {
-                        Some(context) => {
-                            adroit_agents::adapter(account.agent)
-                                .usage(context, crate::paths::home())
-                                .await
-                        }
-                        None => None,
-                    };
+                let got = match super::asked_in(account.agent, account.home.as_deref()) {
+                    Some(context) => {
+                        adroit_agents::adapter(account.agent)
+                            .usage(context, crate::paths::home())
+                            .await
+                    }
+                    None => None,
+                };
                 held.settle(Instant::now(), got);
             }
             if let Some(limits) = held.get() {

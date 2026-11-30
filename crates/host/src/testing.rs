@@ -64,6 +64,12 @@ impl RecordBuilder {
         self
     }
 
+    /// Run in the login kept in `home`.
+    pub fn home(mut self, home: impl Into<std::path::PathBuf>) -> Self {
+        self.0.home = Some(home.into());
+        self
+    }
+
     pub fn build(self) -> Session {
         self.0
     }
