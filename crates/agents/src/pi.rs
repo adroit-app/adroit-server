@@ -7,9 +7,7 @@ use super::*;
 mod commands;
 pub(crate) mod extension;
 mod rpc;
-mod screen;
 mod sessions;
-mod transcript;
 
 pub struct Pi;
 
@@ -78,25 +76,8 @@ impl AgentAdapter for Pi {
         Ok(args)
     }
 
-    fn image_prompt(&self, text: &str, _images: &[PathBuf]) -> String {
-        text.into()
-    }
-
     // Pi attaches no pasted path; the model reads the image with its `read`
     // tool, so each path stands apart from the text after it.
-    fn image_pastes(&self, images: &[PathBuf]) -> Vec<String> {
-        crate::quoted_pastes(images)
-            .into_iter()
-            .map(|paste| paste + " ")
-            .collect()
-    }
-
-    fn image_args(&self, images: &[PathBuf]) -> Vec<String> {
-        images
-            .iter()
-            .map(|image| format!("@{}", image.display()))
-            .collect()
-    }
 
     fn program(&self) -> String {
         "pi".into()
@@ -168,35 +149,6 @@ impl AgentAdapter for Pi {
         })
     }
 
-    fn transcript(
-        &self,
-        context: &AgentContext,
-        home: &Path,
-        session: &adroit_model::Session,
-    ) -> Option<Box<dyn ConversationReader>> {
-        if session.session_id.is_empty() {
-            return None;
-        }
-        Some(Box::new(transcript::Transcript::open(
-            sessions::root(context, home),
-            session.session_id.clone(),
-            &session.cwd,
-            home,
-        )))
-    }
-
-    fn list_sessions(&self, _context: AgentContext) -> Listing {
-        Box::pin(async { Ok(extension::running(&extension::running_dir())) })
-    }
-
-    fn follow(
-        &self,
-        own: &mut [adroit_model::Session],
-        listed: Vec<adroit_model::Running>,
-    ) -> Vec<(u128, Learned)> {
-        crate::follow(Agent::Pi, own, listed)
-    }
-
     fn resume_args(&self, context: &AgentContext, conversation: &str) -> Option<Vec<String>> {
         let mut args = options(context);
         args.extend(["--session-id".into(), conversation.into()]);
@@ -212,47 +164,12 @@ impl AgentAdapter for Pi {
         crate::kept_in(context, sessions::past(&sessions::root(context, home), dir))
     }
 
-    fn conversation(&self) -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-
-    fn start_args(
-        &self,
-        context: &AgentContext,
-        name: &str,
-        conversation: &str,
-        prompt: &str,
-    ) -> Vec<String> {
-        let mut args = options(context);
-        args.extend(["--session-id".into(), conversation.into()]);
-        if !name.trim().is_empty() {
-            args.extend(["--name".into(), name.into()]);
-        }
-        if !prompt.is_empty() {
-            // After `--` a word starting with `@` is still a file to attach.
-            let prompt = match prompt.starts_with('@') {
-                true => format!(" {prompt}"),
-                false => prompt.into(),
-            };
-            args.extend(["--".into(), prompt]);
-        }
-        args
-    }
-
     fn integration_args(&self, program: &Path, state: &Path) -> Vec<String> {
         extension::args(program, &state.join("pi"))
     }
 
     fn history(&self, context: &AgentContext, home: &Path, project: &Path) -> Vec<String> {
         sessions::history(&sessions::root(context, home), project)
-    }
-
-    fn judge_startup(&self, screen: &[String]) -> crate::Judgement<adroit_model::StartupReadiness> {
-        screen::judge_startup(screen)
-    }
-
-    fn rename_command(&self, name: &str) -> Option<String> {
-        Some(format!("/name {name}"))
     }
 }
 
@@ -305,74 +222,6 @@ mod tests {
             options: AgentOptions::Pi(options),
             ..AgentContext::builtin(Agent::Pi)
         }
-    }
-
-    #[test]
-    fn a_session_starts_pi_s_own_interface_in_the_terminal_s_scrollback_with_the_id_adroit_chose() {
-        assert_eq!(
-            Pi.start_args(&AgentContext::builtin(Agent::Pi), "fix", "c0ffee", "read"),
-            [
-                "--tui-mode",
-                "regular",
-                "--session-id",
-                "c0ffee",
-                "--name",
-                "fix",
-                "--",
-                "read"
-            ]
-        );
-        assert!(!Pi.conversation().is_empty());
-        assert_ne!(Pi.conversation(), Pi.conversation());
-    }
-
-    #[test]
-    fn a_profile_s_model_thinking_and_tools_are_pi_s_own_flags() {
-        let context = with(PiOptions {
-            model: " ollama/qwen3 ".into(),
-            thinking: "high".into(),
-            tools: vec!["read".into(), " ".into(), "bash".into()],
-        });
-        let args = Pi.start_args(&context, "", "id", "--help");
-        assert_eq!(
-            args,
-            [
-                "--tui-mode",
-                "regular",
-                "--model",
-                "ollama/qwen3",
-                "--thinking",
-                "high",
-                "--tools",
-                "read,bash",
-                "--session-id",
-                "id",
-                "--",
-                "--help"
-            ]
-        );
-    }
-
-    #[test]
-    fn a_first_prompt_that_starts_like_a_file_is_still_the_prompt() {
-        let args = Pi.start_args(&AgentContext::builtin(Agent::Pi), "n", "id", "@here look");
-        assert_eq!(args.last().map(String::as_str), Some(" @here look"));
-        let args = Pi.start_args(&AgentContext::builtin(Agent::Pi), "n", "id", "");
-        assert!(!args.contains(&"--".to_string()), "{args:?}");
-    }
-
-    #[test]
-    fn images_are_attached_on_start_and_named_by_path_when_pasted() {
-        let images = [
-            PathBuf::from("/tmp/my shot.png"),
-            PathBuf::from("/tmp/b.png"),
-        ];
-        assert_eq!(Pi.image_args(&images), ["@/tmp/my shot.png", "@/tmp/b.png"]);
-        assert_eq!(Pi.image_prompt("look", &images), "look");
-        assert_eq!(
-            Pi.image_pastes(&images),
-            ["\"/tmp/my shot.png\" ", "\"/tmp/b.png\" "]
-        );
     }
 
     #[test]
@@ -463,16 +312,6 @@ mod tests {
             assert!(!Pi.denies(name), "{name}");
         }
         assert_eq!(Pi.state_variable(), "PI_CODING_AGENT_DIR");
-    }
-
-    #[test]
-    fn pi_offers_no_account_usage_and_runs_shell_lines_typed_after_a_bang() {
-        let capabilities = Pi.capabilities();
-        assert!(!capabilities.usage_limits);
-        assert!(capabilities.shell_bang);
-        assert!(capabilities.command_probe);
-        assert_eq!(Pi.usage_url(), None);
-        assert_eq!(Pi.rename_command("fix").as_deref(), Some("/name fix"));
     }
 
     #[test]

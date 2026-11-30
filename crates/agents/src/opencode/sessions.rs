@@ -8,29 +8,6 @@ use serde_json::Value;
 
 use crate::AgentContext;
 
-/// A new conversation's id in the form OpenCode makes its own: `ses_`, the
-/// time it was made counting down, so that newer ones sort first, and
-/// random letters. OpenCode makes the conversation with this id once its
-/// first prompt is sent.
-pub(super) fn new_id() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64);
-    id_at(now, uuid::Uuid::new_v4().as_bytes())
-}
-
-/// The id [`new_id`] makes at `now`, in milliseconds since the epoch, from
-/// the random bytes `random`.
-fn id_at(now: u64, random: &[u8; 16]) -> String {
-    const LETTERS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let counting_down = !(now.wrapping_mul(0x1000) + 1) & 0xffff_ffff_ffff;
-    let letters: String = random[..14]
-        .iter()
-        .map(|byte| char::from(LETTERS[usize::from(*byte) % LETTERS.len()]))
-        .collect();
-    format!("ses_{counting_down:012x}{letters}")
-}
-
 /// The conversations `context`'s login keeps that ran in `dir`, or in any
 /// directory when none is given, asked of OpenCode in `home`. A
 /// conversation a subagent ran under another is left to that one.
@@ -86,19 +63,6 @@ fn listed(context: &AgentContext, out: &str, dir: Option<&Path>) -> Vec<Past> {
 mod tests {
     use super::*;
     use adroit_model::Agent;
-
-    #[test]
-    fn a_new_id_is_one_opencode_makes_newer_ones_first() {
-        // The time of one OpenCode made, ses_e914684c5ffedderBCC47g0J2L.
-        let earlier = id_at(1_792_859_011_898, &[0; 16]);
-        let later = id_at(1_792_859_011_899, &[61; 16]);
-        assert_eq!(earlier.len(), "ses_".len() + 26);
-        assert!(earlier.starts_with("ses_e914684c5ffe"), "{earlier}");
-        assert!(earlier.ends_with("00000000000000"), "{earlier}");
-        assert!(later.ends_with("zzzzzzzzzzzzzz"), "{later}");
-        assert!(later < earlier);
-        assert_ne!(new_id(), new_id());
-    }
 
     #[test]
     fn past_conversations_are_those_of_the_directory_asked_about_by_their_title() {

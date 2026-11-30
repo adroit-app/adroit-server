@@ -97,27 +97,3 @@ pub fn control_error(error: &str) -> String {
         r#"{{"type":"control_response","response":{{"subtype":"error","request_id":"adroit","error":"{error}"}}}}"#
     )
 }
-
-/// A screen showing `text`, a row a line.
-pub fn screen(text: &str) -> Vec<String> {
-    text.lines().map(String::from).collect()
-}
-
-/// A screen kept under `tests/screens`; `claude::dialog`'s tests tell where
-/// each was recorded.
-pub fn recorded(name: &str) -> Vec<String> {
-    let path = format!("{}/tests/screens/{name}.txt", env!("CARGO_MANIFEST_DIR"));
-    screen(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}")))
-}
-
-/// `text` written onto the end of the file at `path`, made if missing.
-pub fn append(path: &Path, text: &str) {
-    use std::io::Write;
-    std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(path)
-        .unwrap()
-        .write_all(text.as_bytes())
-        .unwrap();
-}

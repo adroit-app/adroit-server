@@ -11,17 +11,12 @@ use tokio::process::Command;
 mod adapter;
 pub use adapter::Claude;
 pub mod commands;
-pub mod context;
 mod control;
-pub mod dialog;
 pub mod history;
 pub mod links;
-pub mod metrics;
 pub mod models;
 mod past;
 pub mod places;
-pub mod subagents;
-mod transcript;
 pub mod usage;
 
 #[derive(Debug, thiserror::Error)]

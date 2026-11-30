@@ -9,10 +9,7 @@ use super::*;
 
 mod cli;
 mod plugin;
-#[cfg(test)]
-mod screen;
 mod sessions;
-mod transcript;
 
 pub struct OpenCode;
 
@@ -196,9 +193,6 @@ const ROOTS: [(&str, &str); 5] = [
 const ROOT_NAMES: [&str; 5] = [ROOTS[0].0, ROOTS[1].0, ROOTS[2].0, ROOTS[3].0, ROOTS[4].0];
 
 impl AgentAdapter for OpenCode {
-    fn interrupt_keys(&self) -> &'static [&'static str] {
-        &["Escape", "Escape"]
-    }
     fn agent(&self) -> Agent {
         Agent::OpenCode
     }
@@ -229,17 +223,6 @@ impl AgentAdapter for OpenCode {
 
     // A path pasted into OpenCode's input attaches the file; one in the
     // first prompt is text, which the model can read by.
-    fn image_prompt(&self, text: &str, images: &[PathBuf]) -> String {
-        std::iter::once(text.to_string())
-            .chain(crate::quoted_pastes(images))
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-
-    fn image_pastes(&self, images: &[PathBuf]) -> Vec<String> {
-        crate::quoted_pastes(images)
-    }
 
     fn program(&self) -> String {
         "opencode".into()
@@ -325,14 +308,6 @@ impl AgentAdapter for OpenCode {
         own_login::started(self, &context, args, env)
     }
 
-    fn refusal(&self, context: AgentContext, dir: PathBuf) -> Refusal {
-        Box::pin(async move {
-            let start = launch_in(&context, vec!["--version".into()], Vec::new());
-            let (code, out) = cli::ask(start, &dir, cli::ASKED_FOR).await?;
-            refused(code, &out, &context)
-        })
-    }
-
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             command_probe: false,
@@ -358,23 +333,6 @@ impl AgentAdapter for OpenCode {
         })
     }
 
-    fn transcript(
-        &self,
-        context: &AgentContext,
-        _home: &Path,
-        session: &adroit_model::Session,
-    ) -> Option<Box<dyn ConversationReader>> {
-        if session.session_id.is_empty() {
-            return None;
-        }
-        Some(Box::new(transcript::Transcript::open(
-            context.clone(),
-            session.session_id.clone(),
-            &session.cwd,
-            &adroit_model::paths::home(),
-        )))
-    }
-
     fn resume_args(&self, context: &AgentContext, conversation: &str) -> Option<Vec<String>> {
         let mut args = options(context);
         args.extend(["--session".into(), conversation.into()]);
@@ -388,27 +346,6 @@ impl AgentAdapter for OpenCode {
         dir: Option<&Path>,
     ) -> Vec<adroit_model::Past> {
         crate::kept_in(context, sessions::past(context, home, dir))
-    }
-
-    fn conversation(&self) -> String {
-        sessions::new_id()
-    }
-
-    fn start_args(
-        &self,
-        context: &AgentContext,
-        _name: &str,
-        conversation: &str,
-        prompt: &str,
-    ) -> Vec<String> {
-        let mut args = options(context);
-        args.extend(["--session".into(), conversation.into()]);
-        if !prompt.is_empty() {
-            // Joined to its flag, a prompt that starts like a flag is still
-            // the prompt.
-            args.push(format!("--prompt={prompt}"));
-        }
-        args
     }
 }
 
@@ -497,38 +434,6 @@ fn merge(into: &mut Value, more: Value) {
         (Value::Array(into), Value::Array(more)) => into.extend(more),
         (into, more) => *into = more,
     }
-}
-
-/// The version of OpenCode that answered `--version` with `out`, as its
-/// major, minor and patch numbers.
-fn version(out: &str) -> Option<(u64, u64, u64)> {
-    out.split(|c: char| c.is_whitespace() || c == '\x1b')
-        .map(|word| word.trim_start_matches(|c: char| !c.is_ascii_digit()))
-        .find_map(|word| {
-            let mut numbers = word
-                .split(|c: char| !c.is_ascii_digit())
-                .map(|n| n.parse::<u64>());
-            match (numbers.next(), numbers.next(), numbers.next()) {
-                (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) => Some((major, minor, patch)),
-                _ => None,
-            }
-        })
-}
-
-/// Why OpenCode, which answered `--version` with the exit status `code` and
-/// `out`, cannot run `context`'s sessions: a release older than [`OLDEST`],
-/// whose interface adroit cannot drive. None for one it can, or one that
-/// told nothing adroit can read.
-fn refused(code: Option<i32>, out: &str, context: &AgentContext) -> Option<String> {
-    let found = (code == Some(0)).then(|| version(out)).flatten()?;
-    if (found.0, found.1) >= OLDEST {
-        return None;
-    }
-    let (major, minor) = OLDEST;
-    Some(format!(
-        "profile `{}` runs OpenCode {}.{}.{}, and adroit runs OpenCode {major}.{minor} or later, the `@opencode/cli` package: install it with `npm i -g @opencode/cli` (it takes over the conversations of the release you have), or set the profile's launch command to it under Settings → Agents",
-        context.profile, found.0, found.1, found.2
-    ))
 }
 
 #[cfg(test)]

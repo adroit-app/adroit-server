@@ -80,21 +80,6 @@ impl Collector {
         }
     }
 
-    /// Take in a record another agent wrote, put in the shape of the line
-    /// Claude Code writes for `role`: `content` said at `timestamp`.
-    pub(crate) fn said(
-        &mut self,
-        role: &str,
-        timestamp: &Value,
-        content: Value,
-        exists: &dyn Fn(&Path) -> bool,
-    ) {
-        self.take(
-            &serde_json::json!({"type": role, "timestamp": timestamp, "message": {"content": content}}),
-            exists,
-        );
-    }
-
     pub(crate) fn take(&mut self, v: &Value, exists: &dyn Fn(&Path) -> bool) {
         let assistant = match v["type"].as_str() {
             Some("assistant") => true,
@@ -140,15 +125,6 @@ impl Collector {
         }
     }
 
-    /// Forget every line taken in, as a transcript read again from its start
-    /// needs.
-    pub(crate) fn clear(&mut self) {
-        *self = Collector::new(
-            std::mem::take(&mut self.cwd),
-            std::mem::take(&mut self.home),
-        );
-    }
-
     pub fn links(&self) -> Links {
         let mut sorted: Vec<&(u64, Link)> = self.found.values().collect();
         sorted.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
@@ -178,11 +154,6 @@ impl Collector {
         out.peers = peers.into_iter().map(|(_, p)| p.clone()).collect();
         out.prompts = self.prompts.iter().rev().take(KEPT).cloned().collect();
         out
-    }
-
-    /// Take in that a tool was run, where nothing else of it is brought up.
-    pub(crate) fn ran(&mut self) {
-        self.replying = false;
     }
 
     /// The latest turns, oldest first.
@@ -499,21 +470,6 @@ impl Collector {
             }
         }
     }
-}
-
-/// The call `id` of another agent's file tool `name` on `path`, as the
-/// collector reads Claude Code's own; none for a tool that is not one of
-/// them, or a call that names no path.
-pub(crate) fn file_call(id: &str, name: &str, path: Option<&str>) -> Option<Value> {
-    let name = match name {
-        "read" => "Read",
-        "edit" => "Edit",
-        "write" => "Write",
-        _ => return None,
-    };
-    Some(
-        serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": {"file_path": path?}}),
-    )
 }
 
 #[cfg(test)]

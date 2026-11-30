@@ -55,17 +55,6 @@ fn files(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The file under `root` that holds the conversation `id`, which Pi names
-/// `<when>_<id>.jsonl`.
-pub(super) fn find(root: &Path, id: &str) -> Option<PathBuf> {
-    let suffix = format!("_{id}.jsonl");
-    files(root).into_iter().find(|path| {
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(&suffix))
-    })
-}
-
 /// A session's header: its id and the directory it ran in.
 fn header(line: &[u8]) -> Option<(String, PathBuf)> {
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -241,17 +230,6 @@ mod tests {
             .env
             .insert("PI_CODING_AGENT_SESSION_DIR".into(), "/s".into());
         assert_eq!(root(&own, Path::new("/home")), Path::new("/s"));
-    }
-
-    #[test]
-    fn a_conversation_is_found_by_its_id_in_either_layout() {
-        let dir = tempfile::tempdir().unwrap();
-        let flat = session(dir.path(), "flat-1", "/r/a", &[]);
-        let nested = session(&dir.path().join("--r-b--"), "nested-1", "/r/b", &[]);
-        assert_eq!(find(dir.path(), "flat-1"), Some(flat));
-        assert_eq!(find(dir.path(), "nested-1"), Some(nested));
-        assert_eq!(find(dir.path(), "1"), None);
-        assert_eq!(find(&dir.path().join("missing"), "flat-1"), None);
     }
 
     #[test]

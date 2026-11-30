@@ -8,10 +8,6 @@ impl AgentAdapter for Claude {
         Agent::Claude
     }
 
-    fn judge_startup(&self, screen: &[String]) -> Judgement<adroit_model::StartupReadiness> {
-        crate::rules::judge_startup(Agent::Claude, screen)
-    }
-
     fn instruction_args(&self, instructions: &str) -> Vec<String> {
         vec!["--append-system-prompt".into(), instructions.into()]
     }
@@ -20,19 +16,8 @@ impl AgentAdapter for Claude {
         Ok(options(&context.claude()).args())
     }
 
-    fn image_prompt(&self, text: &str, images: &[PathBuf]) -> String {
-        let mut prompt = text.to_string();
-        for image in images {
-            prompt.push_str(&format!(" @\"{}\"", image.display()));
-        }
-        prompt
-    }
-
     // Named with `@` in a prompt typed in, an image is a file for the model
     // to read; pasted, Claude Code attaches it.
-    fn image_pastes(&self, images: &[PathBuf]) -> Vec<String> {
-        crate::quoted_pastes(images)
-    }
 
     fn program(&self) -> String {
         super::claude_program()
@@ -101,64 +86,6 @@ impl AgentAdapter for Claude {
             .await
         })
     }
-    fn context(
-        &self,
-        context: AgentContext,
-        session: &adroit_model::Session,
-        model: Option<String>,
-    ) -> ContextProbe {
-        let (dir, id) = (session.cwd.clone(), session.session_id.clone());
-        Box::pin(async move {
-            if id.is_empty() {
-                return None;
-            }
-            super::context::probe(
-                |args| asked(&context, args),
-                &dir,
-                &id,
-                model.as_deref(),
-                super::context::PROBE_TIMEOUT,
-            )
-            .await
-        })
-    }
-    fn transcript(
-        &self,
-        context: &AgentContext,
-        home: &Path,
-        session: &adroit_model::Session,
-    ) -> Option<Box<dyn ConversationReader>> {
-        let path = super::places::transcript(context, home, &session.cwd, &session.session_id);
-        Some(Box::new(ClaudeConversation(
-            super::transcript::Transcript::new(path, &session.cwd, home.to_path_buf()),
-        )))
-    }
-    fn work_behind(
-        &self,
-        context: &AgentContext,
-        home: &Path,
-        session: &adroit_model::Session,
-    ) -> Option<Box<dyn WorkBehind>> {
-        let path = super::places::transcript(context, home, &session.cwd, &session.session_id);
-        Some(Box::new(super::subagents::Behind::new(&path)))
-    }
-    fn list_sessions(&self, context: AgentContext) -> Listing {
-        Box::pin(async move {
-            super::list_sessions(|args| asked(&context, args))
-                .await
-                .map_err(|e| match e {
-                    super::Error::Unanswered { .. } => crate::Unlisted::Unanswered,
-                    e => crate::Unlisted::Failed(e.to_string()),
-                })
-        })
-    }
-    fn follow(
-        &self,
-        own: &mut [adroit_model::Session],
-        listed: Vec<adroit_model::Running>,
-    ) -> Vec<(u128, Learned)> {
-        crate::follow(Agent::Claude, own, listed)
-    }
     fn resume_args(&self, context: &AgentContext, conversation: &str) -> Option<Vec<String>> {
         Some(super::resume_args(
             conversation,
@@ -176,19 +103,6 @@ impl AgentAdapter for Claude {
             super::past::read(&super::places::projects(context, home), dir),
         )
     }
-    fn conversation(&self) -> String {
-        super::new_session_id()
-    }
-    fn start_args(
-        &self,
-        context: &AgentContext,
-        name: &str,
-        conversation: &str,
-        prompt: &str,
-    ) -> Vec<String> {
-        let options = options(&context.claude());
-        super::start_args(name, conversation, &options, prompt)
-    }
     fn environment(&self) -> Vec<(String, String)> {
         super::ENV
             .iter()
@@ -197,24 +111,6 @@ impl AgentAdapter for Claude {
     }
     fn history(&self, context: &AgentContext, home: &Path, project: &Path) -> Vec<String> {
         super::history::read(context, home, project)
-    }
-    fn rename_command(&self, name: &str) -> Option<String> {
-        Some(format!("/rename {name}"))
-    }
-}
-
-struct ClaudeConversation(super::transcript::Transcript);
-
-impl ConversationReader for ClaudeConversation {
-    fn stats(&self) -> adroit_model::ConversationStats {
-        self.0.stats()
-    }
-    fn turns(&self) -> Vec<super::links::Turn> {
-        self.0.turns()
-    }
-    fn read(&mut self) -> super::links::Links {
-        self.0.read(&|p: &Path| p.is_file());
-        self.0.links()
     }
 }
 

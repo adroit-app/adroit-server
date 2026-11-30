@@ -514,55 +514,6 @@ fn an_image_is_told_by_its_extension_in_any_case() {
     }
 }
 
-#[test]
-fn a_record_said_is_taken_in_as_the_line_it_stands_for() {
-    let mut c = Collector::new("/w", "/home/me");
-    c.said(
-        "assistant",
-        &json!("2026-10-20T00:00:01.000Z"),
-        json!([{"type": "text", "text": "see https://a.dev"}]),
-        &|_| false,
-    );
-    c.said(
-        "user",
-        &Value::Null,
-        json!([{"type": "text", "text": "and https://b.dev"}]),
-        &|_| false,
-    );
-    assert_eq!(targets(&c.links().urls), ["https://b.dev", "https://a.dev"]);
-}
-
-#[test]
-#[cfg_attr(windows, ignore = "written with Unix paths")]
-fn an_agent_s_file_tools_are_called_as_claude_code_s_with_the_path_resolved() {
-    let mut c = Collector::new("/w", "/home/me");
-    let calls: Vec<Value> = [
-        ("t1", "read", "src/a.rs"),
-        ("t2", "edit", "~/notes/b.md"),
-        ("t3", "write", "../c.txt"),
-        ("t4", "read", "~"),
-    ]
-    .into_iter()
-    .filter_map(|(id, name, path)| file_call(id, name, Some(path)))
-    .collect();
-    c.said("assistant", &Value::Null, json!(calls), &|_| false);
-    assert_eq!(
-        c.links().files,
-        [
-            file("/w/~", Touch::Read, None),
-            file("/c.txt", Touch::Edited, None),
-            file("/home/me/notes/b.md", Touch::Edited, None),
-            file("/w/src/a.rs", Touch::Read, None),
-        ]
-    );
-}
-
-#[test]
-fn a_tool_that_is_not_a_file_tool_or_names_no_path_is_no_file_call() {
-    assert_eq!(file_call("t1", "bash", Some("/w/a")), None);
-    assert_eq!(file_call("t1", "read", None), None);
-}
-
 fn turns(lines: &[String]) -> Vec<Turn> {
     let mut c = Collector::new("/w", "/home/me");
     for line in lines {

@@ -1,27 +1,22 @@
-//! The agents adroit runs in its consoles, each behind one adapter: how it is
-//! started, asked things outside a console, and read back.
+//! The agents adroit drives, each behind one adapter: how it is started, in
+//! its profile's login and as its options say, and asked things beside its
+//! sessions.
 
 mod child;
 pub mod claude;
 mod codex;
 pub mod commands;
-mod delivery;
 mod integration;
 pub mod links;
 pub mod login;
 pub mod opencode;
 pub mod own_login;
 pub mod pi;
-pub mod rules;
-mod tail;
 #[cfg(test)]
 mod testing;
 mod time;
 pub mod usage;
-mod verdict;
-pub use delivery::{DeliveryFailure, DeliveryFuture};
 pub use own_login::conflict;
-pub use verdict::*;
 
 use adroit_model::Agent;
 use adroit_model::config::{CodexOptions, Launch, OpenCodeOptions, PiOptions, SessionOptions};
@@ -59,15 +54,6 @@ pub(crate) async fn output(
         .and_then(Result::ok))
 }
 
-/// Each image's path in double quotes, as a terminal pastes a file dragged
-/// onto it, which an agent's input takes as that image attached.
-pub(crate) fn quoted_pastes(images: &[PathBuf]) -> Vec<String> {
-    images
-        .iter()
-        .map(|image| format!("\"{}\"", image.display()))
-        .collect()
-}
-
 /// `pasts` as the conversations kept in `context`'s login, which a
 /// resume starts from its profile.
 pub(crate) fn kept_in(
@@ -83,47 +69,6 @@ pub(crate) fn kept_in(
             ..past
         })
         .collect()
-}
-
-/// Read `agent`'s `listed` sessions against adroit's `own`: each of `own`
-/// that `agent` runs learns the process that holds its conversation, and
-/// follows that process to the conversation a `/clear`, `/new` or `/resume`
-/// moves it to. What was learned, by each session's daemon id.
-pub(crate) fn follow(
-    agent: Agent,
-    own: &mut [adroit_model::Session],
-    listed: Vec<adroit_model::Running>,
-) -> Vec<(u128, Learned)> {
-    let mut learned = Vec::new();
-    for s in own.iter_mut().filter(|s| s.agent == agent) {
-        let Some(id) = adroit_model::daemon::id_of(&s.id) else {
-            continue;
-        };
-        match s.pid {
-            Some(pid) => {
-                let moved = listed
-                    .iter()
-                    .find(|l| l.pid == pid)
-                    .filter(|l| !l.session_id.is_empty() && l.session_id != s.session_id);
-                if let Some(l) = moved {
-                    s.session_id = l.session_id.clone();
-                    learned.push((id, Learned::Conversation(s.session_id.clone())));
-                }
-            }
-            None => {
-                let holding = listed
-                    .iter()
-                    .filter(|_| !s.session_id.is_empty())
-                    .find(|l| l.session_id == s.session_id)
-                    .map(|l| l.pid);
-                if let Some(pid) = holding {
-                    s.pid = Some(pid);
-                    learned.push((id, Learned::Pid(pid)));
-                }
-            }
-        }
-    }
-    learned
 }
 
 /// `program` as a shell reads it back as one word, for what tells an agent
@@ -248,89 +193,12 @@ pub struct Capabilities {
     pub shell_bang: bool,
 }
 
-/// Why an agent did not list its sessions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Unlisted {
-    /// It did not answer in time: it may not be able to start at all.
-    Unanswered,
-    /// It said why, or could not be run.
-    Failed(String),
-}
-
-type Listing = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Vec<adroit_model::Running>, Unlisted>> + Send>,
->;
-
 type Probe<T> = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<T>>> + Send>>;
-
-type ContextProbe = std::pin::Pin<Box<dyn std::future::Future<Output = Option<(u64, u64)>> + Send>>;
-
-/// A provider reader produces the details the overview can display.
-pub trait ConversationReader: Send {
-    fn read(&mut self) -> crate::links::Links;
-    fn stats(&self) -> adroit_model::ConversationStats {
-        adroit_model::ConversationStats::default()
-    }
-    /// The latest turns as of the last read, oldest first.
-    fn turns(&self) -> Vec<crate::links::Turn> {
-        Vec::new()
-    }
-    /// Whether what was asked of the agent's program is still on its way, so
-    /// a later read tells more.
-    fn reading(&self) -> bool {
-        false
-    }
-}
-
-/// Whether work a session started still runs behind it, read anew on each
-/// call.
-pub trait WorkBehind: Send {
-    fn running(&mut self) -> bool;
-}
-
-impl WorkBehind for claude::subagents::Behind {
-    fn running(&mut self) -> bool {
-        claude::subagents::Behind::running(self)
-    }
-}
-
-type DeveloperInstructions =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + Send>>;
-
-type ConversationLookup =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
-
-/// Why a session cannot start, as its agent's program tells of itself.
-type Refusal = std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>;
 
 /// A terminal agent owns its arguments, environment and optional integrations.
 pub trait AgentAdapter: Sync {
     /// The agent this adapter starts, asks and reads.
     fn agent(&self) -> Agent;
-    fn conversation_title_needs_lookup(&self, _title: &str) -> bool {
-        false
-    }
-
-    fn conversation_matches_title(&self, title: &str, conversation: &str) -> bool {
-        self.conversation_title(title).as_deref() == Some(conversation)
-    }
-
-    fn resolve_conversation(
-        &self,
-        _context: AgentContext,
-        _cwd: PathBuf,
-        _title: String,
-    ) -> ConversationLookup {
-        Box::pin(async { None })
-    }
-
-    fn developer_instructions(
-        &self,
-        _context: AgentContext,
-        _cwd: PathBuf,
-    ) -> DeveloperInstructions {
-        Box::pin(async { Ok(None) })
-    }
 
     /// Arguments that add Adroit's `instructions` to the agent's own.
     fn instruction_args(&self, instructions: &str) -> Vec<String>;
@@ -340,33 +208,6 @@ pub trait AgentAdapter: Sync {
     /// own; refused for an option a driven agent cannot take.
     fn driven_args(&self, context: &AgentContext) -> Result<Vec<String>, String>;
 
-    fn deliver(
-        &self,
-        _context: AgentContext,
-        _cwd: PathBuf,
-        _conversation: String,
-        _envelope: String,
-    ) -> DeliveryFuture {
-        Box::pin(async { Err(DeliveryFailure::Unsupported) })
-    }
-
-    /// The keys that interrupt the turn the agent runs.
-    fn interrupt_keys(&self) -> &'static [&'static str] {
-        &["Escape"]
-    }
-    /// The prompt `text` with `images` named in it as the agent reads them:
-    /// the first prompt it is started with, and a prompt typed into it when
-    /// it takes no [`AgentAdapter::image_pastes`].
-    fn image_prompt(&self, text: &str, images: &[PathBuf]) -> String;
-    /// What is pasted into a running session, one paste for each image,
-    /// for the agent to attach it; none when it is named in the prompt
-    /// instead.
-    fn image_pastes(&self, _images: &[PathBuf]) -> Vec<String> {
-        Vec::new()
-    }
-    fn image_args(&self, _images: &[PathBuf]) -> Vec<String> {
-        Vec::new()
-    }
     fn program(&self) -> String;
     /// The variable naming the directory the agent's program keeps its
     /// state in, which a login of its own sets.
@@ -405,12 +246,6 @@ pub trait AgentAdapter: Sync {
     /// with the exit status `code` and `out` on its output.
     fn standing(&self, code: Option<i32>, _out: &str) -> adroit_model::profile::LoginStanding {
         login::by_status(code)
-    }
-    /// Why a session of `context` cannot start in `dir`, as the agent's
-    /// program, asked as the session would start it, tells of itself; none
-    /// when it can, or tells nothing adroit can read.
-    fn refusal(&self, _context: AgentContext, _dir: PathBuf) -> Refusal {
-        Box::pin(async { None })
     }
     /// What a login of its own starts the program with, ahead of
     /// adroit's arguments.
@@ -455,44 +290,6 @@ pub trait AgentAdapter: Sync {
     fn usage(&self, _context: AgentContext, _home: PathBuf) -> Probe<crate::usage::Limit> {
         Box::pin(async { None })
     }
-    /// How full the context of `session`'s conversation, run on `model`, is,
-    /// for an agent whose transcript does not say.
-    fn context(
-        &self,
-        _context: AgentContext,
-        _session: &adroit_model::Session,
-        _model: Option<String>,
-    ) -> ContextProbe {
-        Box::pin(async { None })
-    }
-    fn transcript(
-        &self,
-        _context: &AgentContext,
-        _home: &Path,
-        _session: &adroit_model::Session,
-    ) -> Option<Box<dyn ConversationReader>> {
-        None
-    }
-    /// What follows the work a session leaves running behind a turn that
-    /// ended, where its agent writes that work into its transcript.
-    fn work_behind(
-        &self,
-        _context: &AgentContext,
-        _home: &Path,
-        _session: &adroit_model::Session,
-    ) -> Option<Box<dyn WorkBehind>> {
-        None
-    }
-    fn list_sessions(&self, _context: AgentContext) -> Listing {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn follow(
-        &self,
-        _own: &mut [adroit_model::Session],
-        _listed: Vec<adroit_model::Running>,
-    ) -> Vec<(u128, Learned)> {
-        Vec::new()
-    }
     /// The arguments that continue the conversation `conversation` in a new
     /// session, run as `context` says; none for an agent that cannot.
     fn resume_args(&self, _context: &AgentContext, _conversation: &str) -> Option<Vec<String>> {
@@ -508,19 +305,6 @@ pub trait AgentAdapter: Sync {
     ) -> Vec<adroit_model::Past> {
         Vec::new()
     }
-    fn conversation(&self) -> String {
-        String::new()
-    }
-    fn conversation_title(&self, _title: &str) -> Option<String> {
-        None
-    }
-    fn start_args(
-        &self,
-        context: &AgentContext,
-        name: &str,
-        conversation: &str,
-        prompt: &str,
-    ) -> Vec<String>;
     /// Arguments that tie the agent to adroit, `program` being adroit's own
     /// command and `state` the folder this instance keeps its state in, where
     /// what the agent loads may be written.
@@ -534,42 +318,6 @@ pub trait AgentAdapter: Sync {
     /// `context`'s login keeps them, `home` being the user's home.
     fn history(&self, _context: &AgentContext, _home: &Path, _project: &Path) -> Vec<String> {
         Vec::new()
-    }
-    /// Whether a dialog holds the keys on `screen`, by its agent's rules.
-    fn dialog_open(&self, screen: &[String]) -> bool {
-        rules::dialog_open(self.agent(), screen)
-    }
-    /// Whether a session just started is ready for its first prompt, as its
-    /// screen shows, and by which rule; by default as [`readiness`] tells
-    /// from its state.
-    fn judge_startup(&self, screen: &[String]) -> Judgement<adroit_model::StartupReadiness> {
-        self.judge_state(screen).then(readiness)
-    }
-    /// How a session stands by its screen, and by which rule, by its agent's
-    /// rules.
-    fn judge_state(&self, screen: &[String]) -> Judgement<adroit_model::State> {
-        rules::judge_state(self.agent(), screen)
-    }
-    fn startup_readiness(&self, screen: &[String]) -> Option<adroit_model::StartupReadiness> {
-        self.judge_startup(screen).value
-    }
-    fn screen_state(&self, screen: &[String]) -> Option<adroit_model::State> {
-        self.judge_state(screen).value
-    }
-    fn rename_command(&self, _name: &str) -> Option<String> {
-        None
-    }
-}
-
-/// Whether a session whose screen shows `state` has started: ready at its
-/// prompt or in a turn, or held at a question; none while it shows neither.
-pub(crate) fn readiness(state: adroit_model::State) -> Option<adroit_model::StartupReadiness> {
-    use adroit_model::{StartupReadiness, State, Wait};
-    match state {
-        State::Idle | State::Working | State::Background => Some(StartupReadiness::Ready),
-        State::Waiting(Wait::Permission) => Some(StartupReadiness::AwaitingPermission),
-        State::Waiting(Wait::Input) => Some(StartupReadiness::AwaitingInput),
-        _ => None,
     }
 }
 
@@ -594,7 +342,7 @@ pub fn launch_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{program, recorded, screen, started};
+    use crate::testing::{program, started};
     use adroit_model::Agent;
 
     #[test]
@@ -617,30 +365,6 @@ mod tests {
             .env
             .insert("HOME".into(), "/launch/home".into());
         assert_eq!(context.variable("HOME"), Some("/launch/home".into()));
-    }
-
-    #[test]
-    fn a_screen_s_state_tells_whether_a_session_has_started() {
-        use adroit_model::{StartupReadiness, State, Wait};
-        for (state, readiness_is) in [
-            (State::Idle, Some(StartupReadiness::Ready)),
-            (State::Working, Some(StartupReadiness::Ready)),
-            (State::Background, Some(StartupReadiness::Ready)),
-            (
-                State::Waiting(Wait::Permission),
-                Some(StartupReadiness::AwaitingPermission),
-            ),
-            (
-                State::Waiting(Wait::Input),
-                Some(StartupReadiness::AwaitingInput),
-            ),
-            (State::Waiting(Wait::Other("x".into())), None),
-            (State::Starting, None),
-            (State::Done, None),
-            (State::Failed, None),
-        ] {
-            assert_eq!(readiness(state.clone()), readiness_is, "{state:?}");
-        }
     }
 
     #[tokio::test]
@@ -672,34 +396,6 @@ mod tests {
         let missing = started(Path::new("/nonexistent/adroit-test-cli"), &[]);
         let out = output(missing, Path::new("/"), Duration::from_secs(5)).await;
         assert!(matches!(out, Err(e) if e.kind() == std::io::ErrorKind::NotFound));
-    }
-    #[test]
-    fn images_are_prepared_for_the_receiving_agent_only_when_sent() {
-        let images = vec![
-            PathBuf::from("/tmp/my shot.png"),
-            PathBuf::from("/tmp/two.png"),
-        ];
-        let claude = adapter(Agent::Claude);
-        // Started with a first prompt, Claude Code reads the images it names.
-        assert_eq!(
-            claude.image_prompt("look", &images),
-            "look @\"/tmp/my shot.png\" @\"/tmp/two.png\""
-        );
-        assert_eq!(
-            claude.image_pastes(&images),
-            ["\"/tmp/my shot.png\"", "\"/tmp/two.png\""]
-        );
-        let codex = adapter(Agent::Codex);
-        assert_eq!(codex.image_prompt("look", &images), "look");
-        assert_eq!(
-            codex.image_pastes(&images),
-            ["\"/tmp/my shot.png\"", "\"/tmp/two.png\""]
-        );
-        assert_eq!(
-            codex.image_args(&images),
-            ["--image", "/tmp/my shot.png", "--image", "/tmp/two.png"]
-        );
-        assert_eq!(claude.image_prompt("", &[]), "");
     }
 
     #[test]
@@ -740,162 +436,6 @@ mod tests {
         assert_eq!(
             adapter(Agent::Codex).usage_url(),
             Some("https://chatgpt.com/settings/usage")
-        );
-    }
-    #[test]
-    fn codex_receives_only_its_own_options_and_preserves_flag_like_prompts() {
-        let mut context = AgentContext::builtin(Agent::Codex);
-        context.codex_mut().unwrap().model = "codex-model".into();
-        let a = adapter(Agent::Codex);
-        assert_eq!(
-            a.start_args(&context, "fix", "", "--help"),
-            ["--no-alt-screen", "--model", "codex-model", "--", "--help"]
-        );
-        assert_eq!(
-            a.start_args(&AgentContext::builtin(Agent::Codex), "fix", "", "read"),
-            ["--no-alt-screen", "--", "read"]
-        );
-        assert!(a.conversation().is_empty());
-        assert!(a.capabilities().command_probe);
-        assert!(!a.capabilities().shell_bang);
-    }
-    #[tokio::test]
-    async fn unsupported_integrations_never_start_claude_for_codex() {
-        let a = adapter(Agent::Codex);
-        assert!(a.environment().is_empty());
-        assert!(
-            a.history(
-                &AgentContext::builtin(Agent::Codex),
-                Path::new("/unused"),
-                Path::new("/unused")
-            )
-            .is_empty()
-        );
-        assert!(
-            a.list_sessions(AgentContext::builtin(Agent::Codex))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            a.transcript(
-                &AgentContext::builtin(Agent::Codex),
-                Path::new("/unused"),
-                &Default::default()
-            )
-            .is_none()
-        );
-        assert!(a.rename_command("fix").is_none());
-    }
-
-    #[test]
-    fn claude_keeps_its_conversation_options_and_integrations() {
-        let a = adapter(Agent::Claude);
-        assert_eq!(
-            a.start_args(&AgentContext::builtin(Agent::Claude), "fix", "uuid", "read"),
-            ["--name", "fix", "--session-id", "uuid", "--", "read"]
-        );
-        assert!(!a.conversation().is_empty());
-        assert!(a.capabilities().command_probe);
-        assert!(a.capabilities().shell_bang);
-    }
-
-    #[test]
-    fn claude_startup_classification_requires_a_live_prompt_or_human_decision() {
-        use adroit_model::StartupReadiness::*;
-        let claude = adapter(Agent::Claude);
-        assert_eq!(
-            claude.startup_readiness(&screen("Trust this project?\n1. Yes\n2. No")),
-            Some(AwaitingTrust)
-        );
-        assert_eq!(
-            claude.startup_readiness(&screen("Do you want to allow this tool?\n1. Yes\n2. No")),
-            Some(AwaitingPermission)
-        );
-        assert_eq!(
-            claude.startup_readiness(&screen("Starting Claude Code...")),
-            None
-        );
-        assert_eq!(claude.startup_readiness(&screen("────────────────────────────────────\n❯ Try something\n────────────────────────────────────")), Some(Ready));
-        assert_eq!(claude.startup_readiness(&screen("Trust this project?\n1. Yes\n2. No\n────────────────────────────────────\n❯ Ask Claude\n────────────────────────────────────")), Some(Ready));
-        assert_eq!(
-            claude.startup_readiness(&screen(
-                "Do you trust the files in this folder?\n1. Yes\n2. No"
-            )),
-            Some(AwaitingTrust)
-        );
-    }
-
-    #[test]
-    fn a_claude_dialog_open_at_startup_awaits_the_user_s_input() {
-        use adroit_model::StartupReadiness::*;
-        let claude = adapter(Agent::Claude);
-        assert_eq!(
-            claude.startup_readiness(&recorded("dev-channels")),
-            Some(AwaitingInput)
-        );
-        assert_eq!(
-            claude.startup_readiness(&recorded("model")),
-            Some(AwaitingInput)
-        );
-    }
-
-    #[test]
-    fn a_named_claude_session_is_ready_while_it_works_and_awaits_a_picker_opened_above() {
-        use adroit_model::StartupReadiness::*;
-        let claude = adapter(Agent::Claude);
-        assert_eq!(
-            claude.startup_readiness(&recorded("working-named")),
-            Some(Ready)
-        );
-        assert_eq!(
-            claude.startup_readiness(&recorded("model-while-working-named")),
-            Some(AwaitingInput)
-        );
-    }
-
-    #[test]
-    fn claude_s_start_is_read_by_the_rule_named() {
-        use adroit_model::StartupReadiness::*;
-        let claude = adapter(Agent::Claude);
-        for (shown, readiness, rule) in [
-            (
-                screen("Trust this project?\n1. Yes\n2. No"),
-                Some(AwaitingTrust),
-                "claude.trust_asked",
-            ),
-            (
-                screen("Do you want to allow this tool?\n1. Yes\n2. No"),
-                Some(AwaitingPermission),
-                "claude.permission_asked",
-            ),
-            (recorded("input"), Some(Ready), "claude.input_box_ready"),
-            (recorded("working"), Some(Ready), "claude.input_box_ready"),
-            (recorded("model"), Some(AwaitingInput), "claude.dialog_open"),
-            (
-                screen("Starting Claude Code..."),
-                None,
-                "claude.nothing_yet",
-            ),
-        ] {
-            let judged = claude.judge_startup(&shown);
-            assert_eq!(
-                (judged.value, judged.verdict.rule.as_str()),
-                (readiness, rule),
-                "{shown:?}"
-            );
-        }
-        assert!(claude.judge_startup(&[]).verdict.default);
-        let trust = claude.judge_startup(&screen("Trust this project?\n1. Yes\n2. No"));
-        assert_eq!(trust.verdict.evidence[0].text, "Trust this project?");
-    }
-
-    #[test]
-    fn claude_is_ready_once_the_development_channels_warning_is_confirmed() {
-        let claude = adapter(Agent::Claude);
-        assert_eq!(
-            claude.startup_readiness(&recorded("dev-channels-confirmed")),
-            Some(adroit_model::StartupReadiness::Ready)
         );
     }
 

@@ -1,8 +1,6 @@
 //! The times the agents write down, read as milliseconds since the Unix
 //! epoch.
 
-use serde_json::Value;
-
 /// Days since the Unix epoch of the civil date `y`-`m`-`d`, after Howard
 /// Hinnant's `days_from_civil`.
 pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -12,21 +10,6 @@ pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
-}
-
-/// The civil date, as year, month and day, `days` after the Unix epoch, after
-/// Howard Hinnant's `civil_from_days`.
-pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 /// Milliseconds since the Unix epoch of a UTC time such as
@@ -49,11 +32,6 @@ pub(crate) fn epoch_ms(s: &str) -> Option<u64> {
     u64::try_from(ms).ok()
 }
 
-/// [`epoch_ms`] of a transcript's `timestamp` field.
-pub(crate) fn timestamp_ms(value: &Value) -> Option<u64> {
-    value.as_str().and_then(epoch_ms)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,19 +42,6 @@ mod tests {
         assert_eq!(days_from_civil(1969, 12, 31), -1);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
         assert_eq!(days_from_civil(2026, 10, 19), 20_745);
-    }
-
-    #[test]
-    fn days_from_the_epoch_give_back_their_civil_date() {
-        for (y, m, d) in [
-            (1970, 1, 1),
-            (1969, 12, 31),
-            (2000, 2, 29),
-            (2000, 3, 1),
-            (2026, 10, 19),
-        ] {
-            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
-        }
     }
 
     #[test]

@@ -4,17 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
-use adroit_model::{Agent, Running};
+use adroit_model::Agent;
 
 use crate::integration::{write_skill, write_whole};
 
 const EXTENSION: &str = include_str!("../../pi/adroit.ts");
 const LOGIN: &str = include_str!("../../pi/login.ts");
-
-/// How far apart the start a record names and the one the system tells of
-/// its process may be for both to be the same process: the extension can
-/// only reckon its own from how long it has run.
-const START_SLACK_SECS: u64 = 5;
 
 /// `text` as a string of the extension's script.
 fn quoted(text: &Path) -> String {
@@ -38,11 +33,6 @@ fn running_in(dir: &Path) -> PathBuf {
 /// adroit's own folder for this instance's Pi.
 fn instance_dir() -> PathBuf {
     crate::integration::instance_dir(Agent::Pi)
-}
-
-/// The folder this instance's Pi sessions keep their records in.
-pub(super) fn running_dir() -> PathBuf {
-    running_in(&instance_dir())
 }
 
 /// Write the extension and adroit's skill into `dir`, naming `program`, over
@@ -89,55 +79,6 @@ fn login_args_in(dir: &Path) -> Vec<String> {
         args.extend(["-e".into(), script.display().to_string()]);
     }
     args
-}
-
-/// When the process `pid` started, in seconds since the epoch, while it runs.
-fn started_secs(pid: u32) -> Option<u64> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-    let pid = Pid::from_u32(pid);
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    system
-        .process(pid)
-        .filter(|p| p.status() != sysinfo::ProcessStatus::Zombie)
-        .map(|p| p.start_time())
-}
-
-/// The conversation each Pi process recorded in `dir` holds. A record whose
-/// process is gone, as one killed or crashed leaves it, or whose pid now
-/// names a process started at another time, is removed.
-pub(super) fn running(dir: &Path) -> Vec<Running> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|e| e == "json"))
-        .filter_map(|path| {
-            Some((
-                serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).ok()?).ok()?,
-                path,
-            ))
-        })
-        .filter_map(|(record, path)| {
-            let pid = u32::try_from(record["pid"].as_u64()?).ok()?;
-            let alive = record["started"].as_u64().is_some_and(|started| {
-                started_secs(pid).is_some_and(|now| now.abs_diff(started) <= START_SLACK_SECS)
-            });
-            if !alive {
-                let _ = std::fs::remove_file(&path);
-                return None;
-            }
-            Some(Running {
-                pid,
-                session_id: record["sessionId"].as_str()?.to_string(),
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -261,12 +202,7 @@ exec sleep 30"#,
         let seen = {
             let record = running_in(dir.path());
             std::fs::create_dir_all(&record).unwrap();
-            let seen = run_in_node(dir.path(), &adroit, true);
-            assert!(
-                running(&record).is_empty(),
-                "a record outlived its conversation"
-            );
-            seen
+            run_in_node(dir.path(), &adroit, true)
         };
         assert_eq!(
             std::fs::read_to_string(dir.path().join("args")).unwrap(),
@@ -399,60 +335,5 @@ exec sleep 30"#,
         assert_eq!(std::fs::read_to_string(script).unwrap(), LOGIN);
         let mode = std::fs::metadata(script).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-    }
-
-    /// A record of the process `pid`, started at `started`, holding `session`.
-    fn record(dir: &Path, file: &str, pid: u32, started: u64, session: &str) {
-        let record = serde_json::json!({"pid": pid, "started": started, "sessionId": session});
-        std::fs::write(dir.join(file), record.to_string()).unwrap();
-    }
-
-    #[test]
-    fn each_record_names_the_process_and_the_conversation_it_holds() {
-        let dir = tempfile::tempdir().unwrap();
-        let me = std::process::id();
-        let started = started_secs(me).unwrap();
-        record(dir.path(), "11.json", me, started, "a");
-        std::fs::write(dir.path().join("12.json"), r#"{"pid":12}"#).unwrap();
-        std::fs::write(
-            dir.path().join("13.json.13.tmp"),
-            r#"{"pid":13,"sessionId":"c"}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("14.json"), "half").unwrap();
-        assert_eq!(
-            running(dir.path()),
-            [Running {
-                pid: me,
-                session_id: "a".into()
-            }]
-        );
-        assert!(running(&dir.path().join("none")).is_empty());
-    }
-
-    #[test]
-    #[cfg_attr(windows, ignore = "runs the Unix program true")]
-    fn a_record_left_by_a_process_gone_or_by_one_whose_pid_is_now_another_s_is_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let me = std::process::id();
-        let started = started_secs(me).unwrap();
-        let gone = {
-            let mut child = std::process::Command::new("true").spawn().unwrap();
-            child.wait().unwrap();
-            child.id()
-        };
-        record(dir.path(), "live.json", me, started, "live");
-        record(dir.path(), "gone.json", gone, started, "gone");
-        record(dir.path(), "reused.json", me, started - 3600, "reused");
-        assert_eq!(
-            running(dir.path()),
-            [Running {
-                pid: me,
-                session_id: "live".into()
-            }]
-        );
-        assert!(dir.path().join("live.json").exists());
-        assert!(!dir.path().join("gone.json").exists());
-        assert!(!dir.path().join("reused.json").exists());
     }
 }
