@@ -1,5 +1,7 @@
 //! The asking side of the work host's conversation, reached at its socket
 //! by path, as the tests reach the hosts they start.
+// Each test binary uses part of it.
+#![allow(dead_code)]
 
 use std::path::Path;
 

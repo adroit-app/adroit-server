@@ -37,8 +37,10 @@ pub(crate) async fn apply(watched: &Watched, window: WindowId, mut job: Request)
         | Request::Kill { .. }
         | Request::Rename { .. }
         | Request::HandBackName { .. }
-        | Request::TakeRequests { .. }
         | Request::Typed { .. } => Err(DRIVEN.into()),
+        Request::TakeRequests { id, from, taken_up } => {
+            take_requests(watched, id, from, taken_up).await
+        }
         Request::ApproveRelay { id, to } => approve_relay(watched, window, id, to).await,
         Request::DeclineRelay { id } => decline_relay(watched, window, id).await,
         Request::Release { id } => {
@@ -164,6 +166,26 @@ async fn drop_workspace(watched: &Watched, window: WindowId, root: PathBuf) -> R
     }
     watched.relist();
     result.map(|_| ())
+}
+
+/// Let the session `from` ask the driven session `id` for work, or no
+/// longer, as the user said in its details.
+async fn take_requests(
+    watched: &Watched,
+    id: String,
+    from: adroit_model::SessionCode,
+    taken_up: bool,
+) -> Result<(), String> {
+    let to = id
+        .parse::<adroit_model::SessionId>()
+        .map_err(|_| "no driven session has that id".to_string())?;
+    crate::delegation::app::with_store(&crate::delegation::app::root(), move |store| {
+        store.let_ask(&from, to, taken_up)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    watched.host().ask_again();
+    Ok(())
 }
 
 /// Pass the words proposed as `id` on to the sessions `to`, as the user

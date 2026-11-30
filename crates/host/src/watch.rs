@@ -19,6 +19,7 @@ mod entries;
 mod github;
 mod history;
 mod marks;
+mod notes;
 mod offers;
 mod owners;
 mod past;
@@ -260,5 +261,6 @@ pub fn start(watched: Watched) {
     crate::environment::spawn(repository::watch(watched.clone()));
     crate::environment::spawn(usage::watch(watched.clone()));
     crate::environment::spawn(timeline::watch(watched.clone()));
+    crate::environment::spawn(notes::watch(watched.clone()));
     crate::environment::spawn(system::watch(watched));
 }

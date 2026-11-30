@@ -9,10 +9,11 @@ use std::time::Duration;
 use adroit_protocol::{Content, EventKind, SessionReply, SessionsReply};
 
 mod support {
+    pub mod at_socket;
     pub mod isolated;
 }
 
-use support::isolated::{Hosts, isolated};
+use support::isolated::{Hosts, isolated, remote_info};
 
 // The ids clients choose for new sessions.
 const S1: &str = "0b9f7d4e-6c1a-4f3e-9a52-1d8e7c6b5a40";
@@ -643,6 +644,222 @@ fn a_driven_session_opens_another_through_adroit_s_server_and_its_message_reache
             serde_json::json!({ "to": code, "body": "after the restart" }),
         );
         sent(root, "after the restart").await;
+    });
+    drop(endpoint);
+}
+
+/// The work host's conversation, as a window's details reach it.
+struct Work {
+    link: adroit_protocol::conversation::Connection,
+    stamp: adroit_protocol::MutationStamp,
+    asked: u64,
+}
+
+impl Work {
+    async fn open(hosts: &Hosts) -> Self {
+        use adroit_protocol::{Event, Request, SPOKEN};
+        let info = remote_info(hosts);
+        let socket = Path::new(info["work"]["socket"].as_str().unwrap());
+        let mut link = support::at_socket::Connection::open(socket).await.unwrap();
+        let epoch = link.hello.mutation_epoch.unwrap();
+        link.requests
+            .send(&Request::Hello {
+                versions: SPOKEN.to_vec(),
+            })
+            .await
+            .unwrap();
+        while !matches!(
+            link.events.next().await.unwrap(),
+            Some(Event::Welcome { .. })
+        ) {}
+        let stamp = adroit_protocol::MutationStamp {
+            instance: info["instance"].as_str().unwrap().into(),
+            work: info["work"]["generation"].as_str().unwrap().into(),
+            terminal: info["terminal"]["generation"].as_str().unwrap().into(),
+            epoch,
+            id: String::new(),
+        };
+        Self {
+            link,
+            stamp,
+            asked: 0,
+        }
+    }
+
+    /// What the work host answers when it carries out `request`.
+    async fn apply(&mut self, request: adroit_protocol::Request) -> adroit_protocol::Answer {
+        use adroit_protocol::{Answer, Ask, Event, MutationState, Request};
+        self.asked += 1;
+        let asked = self.asked;
+        let stamp = adroit_protocol::MutationStamp {
+            id: format!("{asked:032x}"),
+            ..self.stamp.clone()
+        };
+        let ask = Ask::Apply {
+            stamp,
+            request: Box::new(request),
+        };
+        self.link
+            .requests
+            .send(&Request::Ask {
+                asked,
+                ask: Box::new(ask),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(Event::Answer { asked: a, answer }) =
+                    self.link.events.next().await.unwrap()
+                    && a == asked
+                {
+                    match answer {
+                        Answer::Mutation {
+                            status: MutationState::Result { answer },
+                        } => return *answer,
+                        Answer::Mutation { .. } => panic!("{answer:?}"),
+                        other => return other,
+                    }
+                }
+            }
+        })
+        .await
+        .expect("answered in time")
+    }
+
+    /// The requesters the details of `session` list, once `wanted` holds of
+    /// them.
+    async fn requesters(
+        &mut self,
+        session: &str,
+        wanted: impl Fn(&[adroit_model::Requester]) -> bool,
+    ) -> Vec<adroit_model::Requester> {
+        use adroit_protocol::{Change, DetailsChange, Event, Request, Sight};
+        let sight = Sight {
+            details: true,
+            session: Some(session.into()),
+            ..Sight::default()
+        };
+        self.link
+            .requests
+            .send(&Request::Watch(Box::new(sight)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let Some(Event::Patch(patch)) = self.link.events.next().await.unwrap() else {
+                    continue;
+                };
+                for change in patch.changes {
+                    if let Change::Details(DetailsChange::Notes {
+                        session: of,
+                        requesters,
+                        ..
+                    }) = change
+                        && of == session
+                        && wanted(&requesters)
+                    {
+                        return requesters;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the details listed the requesters in time")
+    }
+}
+
+#[test]
+fn a_driven_session_takes_requests_and_hears_words_passed_on_as_the_user_decides_in_the_details() {
+    use adroit_protocol::{Answer, Request};
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, APP_SERVER).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let endpoint = Endpoint::start(root, &codex);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let mut alpha_stream = link.open(format!("session/{A}")).unwrap();
+        let dir = root.to_string_lossy();
+        ask(
+            &alpha_stream,
+            serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": dir, "name": "alpha" }),
+        )
+        .await;
+        assert_eq!(answer(&mut alpha_stream).await, SessionReply::Done { id: "r1".into() });
+        let alpha_env = sent(root, "\"thread/start\"").await.env;
+        let mut alpha = Mcp::start(root, &alpha_env);
+        let started = alpha.call(
+            "start_session",
+            serde_json::json!({ "prompt": "build the thing", "agent": "codex", "name": "beta" }),
+        );
+        let beta_code = started["code"].as_str().unwrap().to_string();
+        let beta_id = started["id"].as_str().unwrap().to_string();
+        let mut beta = Mcp::start(root, &sent(root, "build the thing").await.env);
+        let alpha_code = listed(&link)
+            .await
+            .into_iter()
+            .find(|session| session.id == A)
+            .and_then(|session| session.code)
+            .unwrap();
+        let mut work = Work::open(&hosts).await;
+
+        // Alpha takes up what beta asks of it once the user lets beta ask.
+        let asking = serde_json::json!({ "to": alpha_code, "body": "review it" });
+        assert_eq!(beta.call("request", asking.clone())["taken_up"], false);
+        let listed = work
+            .requesters(A, |requesters| !requesters.is_empty())
+            .await;
+        assert_eq!(listed[0].code.as_str(), beta_code);
+        assert!(!listed[0].taken_up);
+        let letting = Request::TakeRequests {
+            id: A.into(),
+            from: beta_code.parse().unwrap(),
+            taken_up: true,
+        };
+        assert_eq!(work.apply(letting).await, Answer::Done);
+        work.requesters(A, |requesters| requesters.iter().any(|r| r.taken_up))
+            .await;
+        assert_eq!(beta.call("request", asking)["taken_up"], true);
+
+        // What alpha proposes reaches beta as the user's words once approved.
+        let proposing = |to: &str, body: &str| serde_json::json!({ "to": [to], "body": body });
+        let proposed = alpha.call("propose_relay", proposing(&beta_code, "use tabs"));
+        let relay: adroit_model::MessageId =
+            serde_json::from_value(proposed["proposed"].clone()).unwrap();
+        let approving = Request::ApproveRelay {
+            id: relay,
+            to: vec![beta_code.parse().unwrap()],
+        };
+        assert_eq!(work.apply(approving).await, Answer::Done);
+        let heard = sent(root, "use tabs").await.sent;
+        assert!(heard.contains("[user] through alpha"), "{heard}");
+
+        // Words that came through alpha are not beta's to pass on, until the
+        // user writes to beta.
+        let (refused, failed) =
+            beta.call_from(None, "propose_relay", proposing(&alpha_code, "use tabs"));
+        assert!(failed && refused.contains("through another session"), "{refused}");
+        let mut beta_stream = link.open(format!("session/{beta_id}")).unwrap();
+        ask(
+            &beta_stream,
+            serde_json::json!({ "op": "prompt", "id": "b1", "text": "tell alpha to use spaces" }),
+        )
+        .await;
+        assert_eq!(answer(&mut beta_stream).await, SessionReply::Done { id: "b1".into() });
+        let proposed = beta.call("propose_relay", proposing(&alpha_code, "use spaces"));
+
+        // What the user declines is passed on to nobody.
+        let relay: adroit_model::MessageId =
+            serde_json::from_value(proposed["proposed"].clone()).unwrap();
+        assert_eq!(work.apply(Request::DeclineRelay { id: relay }).await, Answer::Done);
+        let late = Request::ApproveRelay {
+            id: relay,
+            to: vec![alpha_code.parse().unwrap()],
+        };
+        assert!(matches!(work.apply(late).await, Answer::Failed { .. }));
     });
     drop(endpoint);
 }
