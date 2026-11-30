@@ -412,7 +412,10 @@ fn tui_command(
     let mut command = Vec::new();
     if !env.is_empty() {
         command.push("env".to_string());
-        command.extend(env.into_iter().map(|(name, value)| format!("{name}={value}")));
+        command.extend(
+            env.into_iter()
+                .map(|(name, value)| format!("{name}={value}")),
+        );
     }
     command.push(program);
     command.extend(args);
@@ -588,7 +591,10 @@ mod tests {
             .insert("CODEX_HOME".into(), "/work/codex".into());
         context.codex_mut().unwrap().sandbox_mode = "read-only".into();
         let command = tui_command(&context, "th").unwrap();
-        assert_eq!(&command[..5], ["env", "CODEX_HOME=/work/codex", "codex", "resume", "th"]);
+        assert_eq!(
+            &command[..5],
+            ["env", "CODEX_HOME=/work/codex", "codex", "resume", "th"]
+        );
         let joined = command.join(" ");
         assert!(joined.contains("--sandbox read-only"), "{joined}");
     }
@@ -600,10 +606,19 @@ mod tests {
         context.home = Some(home.path().join("work"));
         context.adroit = "/bin/adroit".into();
         let command = tui_command(&context, "c-1").unwrap();
-        let at = command.iter().position(|word| word == "/bin/adroit").unwrap();
-        assert!(command[..at].iter().skip(1).all(|word| word.contains('=')), "{command:?}");
+        let at = command
+            .iter()
+            .position(|word| word == "/bin/adroit")
+            .unwrap();
+        assert!(
+            command[..at].iter().skip(1).all(|word| word.contains('=')),
+            "{command:?}"
+        );
         assert_eq!(command[at + 1], adroit_agents::own_login::SUBCOMMAND);
-        assert!(command.ends_with(&["--resume".into(), "c-1".into()]), "{command:?}");
+        assert!(
+            command.ends_with(&["--resume".into(), "c-1".into()]),
+            "{command:?}"
+        );
     }
 
     #[test]

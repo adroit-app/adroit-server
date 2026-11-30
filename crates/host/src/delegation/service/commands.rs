@@ -265,10 +265,7 @@ pub(super) async fn start(
             permissions: start.permissions.as_ref(),
         };
         // A worktree made for a session that never started is taken back.
-        let opened = sessions
-            .open(&id, opening)
-            .await
-            .map_err(|error| crate::starting::Failure::new(Stage::NotStarted, error.to_string()));
+        let opened = sessions.open(&id, opening).await;
         let kept = crate::starting::settled(worktree, opened)
             .await
             .map_err(|failure| Error::new(Code::Storage, failure.message))?;

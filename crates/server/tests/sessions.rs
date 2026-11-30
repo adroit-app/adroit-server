@@ -768,19 +768,31 @@ fn a_session_renamed_keeps_its_name_and_one_forgotten_once_its_driver_ended_is_g
             serde_json::json!({ "op": "start", "id": "r6", "agent": "codex", "dir": dir }),
         )
         .await;
-        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r6".into() });
+        assert_eq!(
+            answer(&mut again).await,
+            SessionReply::Done { id: "r6".into() }
+        );
         ask(&again, serde_json::json!({ "op": "subscribe", "from": 1 })).await;
         ask(
             &again,
             serde_json::json!({ "op": "prompt", "id": "r7", "text": "anew" }),
         )
         .await;
-        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r7".into() });
+        assert_eq!(
+            answer(&mut again).await,
+            SessionReply::Done { id: "r7".into() }
+        );
         ask(&again, serde_json::json!({ "op": "stop", "id": "r8" })).await;
-        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r8".into() });
+        assert_eq!(
+            answer(&mut again).await,
+            SessionReply::Done { id: "r8".into() }
+        );
         stopped(&link, S1).await;
         ask(&again, serde_json::json!({ "op": "forget", "id": "r9" })).await;
-        assert_eq!(answer(&mut again).await, SessionReply::Done { id: "r9".into() });
+        assert_eq!(
+            answer(&mut again).await,
+            SessionReply::Done { id: "r9".into() }
+        );
     });
     drop(endpoint);
     // Nor does a work host that starts again list it.

@@ -361,7 +361,9 @@ impl Sessions {
             };
             let log = self.logs.lock().unwrap().get(&id).cloned();
             let told = match log {
-                Some(log) => log.summary().map(|session| SessionsReply::Changed { session }),
+                Some(log) => log
+                    .summary()
+                    .map(|session| SessionsReply::Changed { session }),
                 // Told of only as it is forgotten.
                 None => Some(SessionsReply::Removed { id }),
             };
@@ -840,7 +842,13 @@ impl Sessions {
             (Some(delegating), Some(kept), Some(known)) => {
                 let program = self.agents.get(&agent).cloned();
                 delegating
-                    .tui(&kept, known, std::path::Path::new(&dir), &conversation, program)
+                    .tui(
+                        &kept,
+                        known,
+                        std::path::Path::new(&dir),
+                        &conversation,
+                        program,
+                    )
                     .await?
             }
             _ => self.plain_tui(&agent, conversation)?,
@@ -1033,8 +1041,14 @@ impl Sessions {
 
     /// Starts the driven session `id` for another session, the delegation
     /// record `parent`, and sends its agent `prompt` first: the record it
-    /// is kept by.
-    pub async fn open(self: &Arc<Self>, id: &str, opening: Opening<'_>) -> std::io::Result<Kept> {
+    /// is kept by. Once its driver was started, a failure says the session
+    /// may have run.
+    pub(crate) async fn open(
+        self: &Arc<Self>,
+        id: &str,
+        opening: Opening<'_>,
+    ) -> Result<Kept, crate::starting::Failure> {
+        use crate::starting::{Failure, Stage};
         let log = self.log(id);
         *log.name.lock().unwrap() = Some(opening.name.to_string());
         let asked = Asked {
@@ -1046,20 +1060,26 @@ impl Sessions {
             permissions: opening.permissions,
         };
         self.start(id, opening.agent, opening.dir, asked, None)
-            .await?;
+            .await
+            .map_err(|error| Failure::new(Stage::NotStarted, error.to_string()))?;
+        let ran = |error: String| Failure::new(Stage::MayHaveRun, error);
         let kept = log
             .kept
             .lock()
             .unwrap()
             .clone()
-            .ok_or_else(|| std::io::Error::other("the session was not recorded"))?;
+            .ok_or_else(|| ran("the session was not recorded".into()))?;
         let prompt = SessionRequest::Prompt {
             id: format!("opened-{id}"),
             text: opening.prompt.to_string(),
             delivery: None,
             images: Vec::new(),
         };
-        self.ask_driver(id, &prompt).await?;
+        self.ask_driver(id, &prompt).await.map_err(|error| {
+            ran(format!(
+                "the session started but was not given its prompt: {error}"
+            ))
+        })?;
         Ok(kept)
     }
 }
@@ -1344,6 +1364,32 @@ async fn send_list(sender: &Outgoing, reply: &SessionsReply) -> Result<(), Gone>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_whose_driver_never_started_is_said_not_to_have_run() {
+        let state = tempfile::tempdir().unwrap();
+        let sessions = Sessions::new(
+            Client::new(state.path().join("no-keeper.sock")),
+            "/bin/adroit".into(),
+            HashMap::new(),
+            None,
+        );
+        let opening = Opening {
+            agent: "codex",
+            dir: "/repo",
+            name: "fix",
+            name_given: false,
+            model: None,
+            permission_mode: None,
+            parent: adroit_model::SessionId::new(),
+            prompt: "go",
+            profile: None,
+            permissions: None,
+        };
+        let id = adroit_model::SessionId::new().to_string();
+        let failed = sessions.open(&id, opening).await.unwrap_err();
+        assert_eq!(failed.stage, crate::starting::Stage::NotStarted);
+    }
 
     #[test]
     fn the_folders_driven_sessions_run_in_are_known_by_their_delegation_root_while_they_run() {
