@@ -261,6 +261,7 @@ impl Claude {
                     self.begin_turn(step, &text);
                 }
             }
+            _ if notice(message) => {}
             _ => step.event(EventKind::Other {
                 agent: AGENT.into(),
                 raw: message.clone(),
@@ -306,6 +307,34 @@ impl Claude {
             }
             _ => {}
         }
+    }
+}
+
+/// Whether `message` only tells how Claude Code stands for the moment: its
+/// status, rate limits, hooks, a tool's progress and the like, which no
+/// client shows in the conversation. A permission mode a status tells is
+/// not taken for a meta either, as a meta tells a driver started again and
+/// closes the asks open.
+fn notice(message: &Value) -> bool {
+    match message["type"].as_str() {
+        Some("system") => matches!(
+            message["subtype"].as_str(),
+            Some(
+                "status"
+                    | "hook_started"
+                    | "hook_progress"
+                    | "hook_response"
+                    | "files_persisted"
+                    | "task_started"
+                    | "task_progress"
+                    | "task_notification"
+            )
+        ),
+        Some(
+            "rate_limit_event" | "tool_progress" | "auth_status" | "prompt_suggestion"
+            | "tool_use_summary" | "keep_alive",
+        ) => true,
+        _ => false,
     }
 }
 

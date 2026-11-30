@@ -146,3 +146,44 @@ fn claude_code_s_session_is_told_as_the_conversation() {
         matches!(&events(&told)[0], EventKind::Meta { conversation: Some(c), .. } if c == "s-old")
     );
 }
+
+#[test]
+fn claude_code_s_progress_notices_are_not_logged() {
+    let mut claude = Claude::new();
+    for notice in [
+        json!({ "type": "system", "subtype": "status", "status": "compacting", "session_id": "s-1" }),
+        json!({ "type": "system", "subtype": "status", "status": null, "permissionMode": "default" }),
+        json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "allowed" } }),
+        json!({ "type": "system", "subtype": "hook_started", "hook_name": "SessionStart" }),
+        json!({ "type": "system", "subtype": "hook_progress", "hook_name": "SessionStart" }),
+        json!({ "type": "system", "subtype": "hook_response", "hook_name": "SessionStart" }),
+        json!({ "type": "tool_progress", "tool_use_id": "t1", "elapsed_time_seconds": 3 }),
+        json!({ "type": "auth_status", "isAuthenticating": false }),
+        json!({ "type": "prompt_suggestion", "suggestion": "run the tests" }),
+        json!({ "type": "tool_use_summary", "summary": "read 3 files" }),
+        json!({ "type": "system", "subtype": "files_persisted", "files": [] }),
+        json!({ "type": "system", "subtype": "task_progress", "task_id": "a" }),
+        json!({ "type": "keep_alive" }),
+    ] {
+        let step = claude.message(notice.clone());
+        assert!(step.out.is_empty(), "{notice} came out as {:?}", step.out);
+    }
+}
+
+#[test]
+fn a_compaction_and_what_claude_code_newly_says_are_told_as_they_came() {
+    let mut claude = Claude::new();
+    for told in [
+        json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": { "trigger": "auto" } }),
+        json!({ "type": "something_new" }),
+    ] {
+        let step = claude.message(told.clone());
+        assert_eq!(
+            events(&step),
+            [EventKind::Other {
+                agent: AGENT.into(),
+                raw: told
+            }]
+        );
+    }
+}
