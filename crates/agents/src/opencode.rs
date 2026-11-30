@@ -49,6 +49,18 @@ pub fn config_args(fragment: Value) -> Vec<String> {
     vec![FRAGMENT.into(), fragment.to_string()]
 }
 
+/// The variable, and its value, that give an OpenCode started apart from
+/// [`AgentAdapter::launch`] the fragments among `args`, as a launch merges
+/// them; none when they hold none.
+pub fn config_variable(args: Vec<String>) -> Option<(String, String)> {
+    let (_, mut config) = fragments(args);
+    rules_last(&mut config);
+    config
+        .as_object()
+        .is_some_and(|config| !config.is_empty())
+        .then(|| (CONFIG.into(), config.to_string()))
+}
+
 /// The agent OpenCode starts as when nothing names one.
 const DEFAULT_AGENT: &str = "build";
 

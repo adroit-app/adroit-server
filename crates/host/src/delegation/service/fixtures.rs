@@ -53,6 +53,7 @@ pub(super) fn watching(
         program: "/adroit".into(),
         root: dir.path().into(),
         settings: Arc::new(|| Ok(Settings::default())),
+        sessions: None,
     };
     let native = adroit_term::Session {
         id: 1,

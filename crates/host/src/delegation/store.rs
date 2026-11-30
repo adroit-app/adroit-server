@@ -266,9 +266,50 @@ impl Store {
 
     /// Records a session and returns the identity and credential it acts with.
     pub fn register(&mut self, new: NewSession) -> Result<(SessionId, String)> {
+        let id = SessionId::new();
+        self.register_as(id, new).map(|token| (id, token))
+    }
+
+    /// Records a session under `id`, the id its client chose, and returns
+    /// the credential it acts with. A session recorded as `id` already, as
+    /// one whose driver starts again is, is recorded anew in its place: it
+    /// keeps its code and the session that opened it, and its old credential
+    /// acts no more.
+    pub fn register_as(&mut self, id: SessionId, new: NewSession) -> Result<String> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(parent) = new.parent
+            && session(&transaction, parent)?
+                .ok_or_else(|| Error::new(Code::NotFound, "the opening session is unknown"))?
+                .ended
+        {
+            return Err(Error::new(Code::Refused, "the opening session has ended"));
+        }
+        let token = format!("{}{}", SessionId::new(), SessionId::new());
+        if session(&transaction, id)?.is_some() {
+            transaction.execute(
+                "UPDATE sessions SET token = ?2, agent = ?3, profile = ?4, home = ?5, name = ?6, cwd = ?7, launch = ?8, readiness = ?9, started_ms = ?10, model = ?11, permissions = ?12, name_given = ?13, ended = 0, interrupted = 0
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    token,
+                    new.agent.key(),
+                    new.profile.as_str(),
+                    new.home.as_ref().map(|home| home.to_string_lossy().into_owned()),
+                    new.name,
+                    new.cwd.to_string_lossy(),
+                    serde_json::to_string(&new.launch).map_err(Error::storage)?,
+                    Readiness::Starting.key(),
+                    new.started_ms as i64,
+                    new.model,
+                    serde_json::to_string(&new.permissions).map_err(Error::storage)?,
+                    new.name_given,
+                ],
+            )?;
+            transaction.commit()?;
+            return Ok(token);
+        }
         if let Some(parent) = new.parent
             && session(&transaction, parent)?
                 .ok_or_else(|| Error::new(Code::NotFound, "the opening session is unknown"))?
@@ -280,8 +321,6 @@ impl Store {
             Some(code) => code,
             None => draw_code(&transaction, SessionCode::random)?,
         };
-        let id = SessionId::new();
-        let token = format!("{}{}", SessionId::new(), SessionId::new());
         transaction.execute(
             "INSERT INTO sessions (id, token, parent, agent, profile, home, name, cwd, launch, readiness, started_ms, model, permissions, name_given, code)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
@@ -304,7 +343,7 @@ impl Store {
             ],
         )?;
         transaction.commit()?;
-        Ok((id, token))
+        Ok(token)
     }
 
     pub fn authenticate(&self, token: &str) -> Result<SessionId> {
@@ -1536,6 +1575,48 @@ mod tests {
             bodies.push(message.body);
         }
         bodies
+    }
+
+    #[test]
+    fn a_session_is_recorded_under_the_id_its_client_chose() {
+        let (_dir, mut store) = store();
+        let id = SessionId::new();
+
+        let token = store.register_as(id, new(None, "driven")).unwrap();
+
+        assert_eq!(store.authenticate(&token).unwrap(), id);
+        assert_eq!(store.known(id).unwrap().name, "driven");
+    }
+
+    #[test]
+    fn a_session_recorded_again_under_its_id_keeps_its_code_and_acts_with_its_new_credential_alone()
+    {
+        let (_dir, mut store) = store();
+        let opener = register(&mut store, None, "opener");
+        let id = SessionId::new();
+        let old = store.register_as(id, new(Some(opener), "driven")).unwrap();
+        let kept = code(&store, id);
+        store.set_readiness(id, Readiness::Ready).unwrap();
+        store.end(id).unwrap();
+        // Its opener having ended meanwhile keeps it from starting again no more.
+        store.end(opener).unwrap();
+
+        let token = store.register_as(id, new(None, "again")).unwrap();
+
+        let again = store.known(id).unwrap();
+        assert_eq!(
+            (
+                again.code,
+                again.name.as_str(),
+                again.ended,
+                again.readiness,
+                again.parent
+            ),
+            (kept, "again", false, Readiness::Starting, Some(opener))
+        );
+        assert_eq!(store.authenticate(&token).unwrap(), id);
+        assert!(store.authenticate(&old).is_err());
+        assert_eq!(store.sessions().unwrap().len(), 2);
     }
 
     #[test]

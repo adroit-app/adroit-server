@@ -24,6 +24,7 @@ mod trust;
 mod watcher;
 
 pub use serve::envelope;
+pub(crate) use serve::next_message;
 
 type SettingsSource = Arc<dyn Fn() -> std::result::Result<Settings, String> + Send + Sync>;
 
@@ -53,6 +54,9 @@ pub struct Context {
     program: PathBuf,
     root: PathBuf,
     settings: SettingsSource,
+    /// The sessions this work host drives, which a session's start opens
+    /// among; none while they cannot be driven.
+    sessions: Option<Arc<crate::structured::Sessions>>,
 }
 
 impl Context {
@@ -106,6 +110,7 @@ impl Service {
         daemon: Daemon,
         program: PathBuf,
         settings: impl Fn() -> std::result::Result<Settings, String> + Send + Sync + 'static,
+        sessions: Option<Arc<crate::structured::Sessions>>,
     ) -> Result<Self> {
         adroit_sys::fs::private_dir(root).map_err(Error::storage)?;
         let claim = adroit_sys::fs::lockable(root).map_err(Error::storage)?;
@@ -123,6 +128,7 @@ impl Service {
             program,
             root: root.to_path_buf(),
             settings: Arc::new(settings),
+            sessions,
         };
         let socket = protocol::socket(root);
         adroit_term::own_dir(&socket).map_err(Error::storage)?;

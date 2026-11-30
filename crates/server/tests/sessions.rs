@@ -14,18 +14,171 @@ mod support {
 
 use support::isolated::{Hosts, isolated};
 
+// The ids clients choose for new sessions.
+const S1: &str = "0b9f7d4e-6c1a-4f3e-9a52-1d8e7c6b5a40";
+const C1: &str = "5e2a1c9d-3b7f-4a68-8e0d-2f4c6a8b1e93";
+const C2: &str = "9c4e7a2b-1d5f-4b83-a6e9-0c3d5f7a9b21";
+const A: &str = "3f8b2d6a-7e1c-4d95-b0a4-6e2c8f1a3d57";
+
+/// A Codex app server that answers each call by its id, runs each turn at
+/// once, and writes down beside itself, under its process id, how it was
+/// started, its environment and every line it was sent.
 const APP_SERVER: &str = r#"#!/bin/sh
 test "$1" = app-server || exit 2
-read l; echo '{"id":"adroit-1","result":{}}'
-read l
-read l; echo '{"id":"adroit-2","result":{"thread":{"id":"th"},"model":"fake"}}'
-read l; echo '{"id":"adroit-3","result":{"turn":{"id":"t1"}}}'
-echo '{"method":"turn/started","params":{"turn":{"id":"t1"}}}'
-echo '{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m1"}}}'
-echo '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"hi"}}'
-echo '{"method":"turn/completed","params":{"turn":{"id":"t1","status":"completed"}}}'
-exec sleep 60
+log="$(dirname "$0")/codex-$$"
+env > "$log.env"
+printf '%s\n' "$*" > "$log.args"
+turns=0
+while IFS= read -r l; do
+  printf '%s\n' "$l" >> "$log.in"
+  id=${l#*\"id\":\"}; id=${id%%\"*}
+  case "$l" in
+    *'"method":"initialize"'*) echo "{\"id\":\"$id\",\"result\":{}}" ;;
+    *'"method":"config/read"'*) echo "{\"id\":\"$id\",\"result\":{\"config\":{}}}" ;;
+    *'"method":"thread/'*) echo "{\"id\":\"$id\",\"result\":{\"thread\":{\"id\":\"th\"},\"model\":\"fake\"}}" ;;
+    *'"method":"turn/start"'*)
+      turns=$((turns + 1)); t="t$turns"
+      echo "{\"id\":\"$id\",\"result\":{\"turn\":{\"id\":\"$t\"}}}"
+      echo "{\"method\":\"turn/started\",\"params\":{\"turn\":{\"id\":\"$t\"}}}"
+      echo '{"method":"item/started","params":{"item":{"type":"agentMessage","id":"m1"}}}'
+      echo '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"hi"}}'
+      echo "{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"$t\",\"status\":\"completed\"}}}" ;;
+  esac
+done
 "#;
+
+/// What one fake app server in `root` wrote down: how it was started, its
+/// environment, and the lines it was sent.
+struct Faked {
+    args: String,
+    env: String,
+    sent: String,
+}
+
+/// What each fake app server in `root` wrote down so far.
+fn faked(root: &Path) -> Vec<Faked> {
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    std::fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stem = name.strip_suffix(".args")?.to_string();
+            Some(Faked {
+                args: read(root.join(format!("{stem}.args"))),
+                env: read(root.join(format!("{stem}.env"))),
+                sent: read(root.join(format!("{stem}.in"))),
+            })
+        })
+        .collect()
+}
+
+/// The first fake app server in `root` that was sent `text`, once one has.
+async fn sent(root: &Path, text: &str) -> Faked {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(found) = faked(root)
+                .into_iter()
+                .find(|faked| faked.sent.contains(text))
+            {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no app server was sent {text}"))
+}
+
+/// The value `name` has in `env`, as `env` prints it.
+fn variable(env: &str, name: &str) -> String {
+    env.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no {name} in {env}"))
+        .to_string()
+}
+
+/// Adroit's MCP server, run as the agent of the session whose environment
+/// `env` is runs it.
+struct Mcp {
+    child: std::process::Child,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    next: u64,
+}
+
+impl Mcp {
+    fn start(root: &Path, env: &str) -> Self {
+        use std::io::BufRead;
+        use std::process::Stdio;
+        let mut child = isolated(root)
+            .arg("mcp")
+            .env(
+                "ADROIT_DELEGATION_TOKEN",
+                variable(env, "ADROIT_DELEGATION_TOKEN"),
+            )
+            .env(
+                "ADROIT_DELEGATION_ROOT",
+                variable(env, "ADROIT_DELEGATION_ROOT"),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut mcp = Self {
+            child,
+            lines,
+            next: 0,
+        };
+        mcp.ask(
+            "initialize",
+            serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }),
+        );
+        mcp.write(serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        mcp
+    }
+
+    fn write(&mut self, message: serde_json::Value) {
+        use std::io::Write;
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{message}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.next += 1;
+        let id = self.next;
+        self.write(
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        );
+        loop {
+            let line = self.lines.next().expect("an answer").unwrap();
+            let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if answer["id"] == id {
+                return answer["result"].clone();
+            }
+        }
+    }
+
+    /// What the tool `name` answers `arguments` with.
+    fn call(&mut self, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+        let result = self.ask(
+            "tools/call",
+            serde_json::json!({ "name": name, "arguments": arguments }),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert_eq!(result["isError"], false, "{text}");
+        serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.into()))
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 struct Endpoint(std::process::Child);
 
@@ -125,7 +278,7 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
     let endpoint = Endpoint::start(root, &codex);
     let first = runtime.block_on(async {
         let link = link(root).await;
-        let mut session = link.open("session/s1").unwrap();
+        let mut session = link.open(format!("session/{S1}")).unwrap();
         let dir = root.to_string_lossy();
         ask(
             &session,
@@ -149,7 +302,7 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
         let events = turn(&mut session).await;
         let listed = listed(&link).await;
         // Another subscriber is told where the logged events end.
-        let mut later = link.open("session/s1").unwrap();
+        let mut later = link.open(format!("session/{S1}")).unwrap();
         ask(&later, serde_json::json!({ "op": "subscribe", "from": 1 })).await;
         let mut logged = Vec::new();
         let caught_up = loop {
@@ -162,7 +315,7 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
         assert_eq!(caught_up, listed[0].last);
         assert_eq!(logged.last(), Some(&caught_up));
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].id, "s1");
+        assert_eq!(listed[0].id, S1);
         assert_eq!(listed[0].agent, "codex");
         assert_eq!(listed[0].conversation.as_deref(), Some("th"));
         assert!(listed[0].running && !listed[0].working);
@@ -185,7 +338,9 @@ fn a_session_started_on_its_stream_runs_a_turn_and_its_log_outlives_the_endpoint
         let listed = listed(&link).await;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].dir, root.to_string_lossy());
-        let mut session = link.open("session/s1").unwrap();
+        // Its record outlives the endpoint too.
+        assert_eq!(listed[0].code, code);
+        let mut session = link.open(format!("session/{S1}")).unwrap();
         ask(
             &session,
             serde_json::json!({ "op": "subscribe", "from": 1 }),
@@ -268,7 +423,7 @@ fn a_start_runs_claude_in_the_permission_mode_it_names_and_codex_refuses_one() {
     runtime.block_on(async {
         let link = link(root).await;
         let dir = root.to_string_lossy();
-        let mut asking = link.open("session/c1").unwrap();
+        let mut asking = link.open(format!("session/{C1}")).unwrap();
         ask(
             &asking,
             serde_json::json!({ "op": "start", "id": "r1", "agent": "claude", "dir": dir, "permission_mode": "default" }),
@@ -295,7 +450,7 @@ fn a_start_runs_claude_in_the_permission_mode_it_names_and_codex_refuses_one() {
         .expect("claude started");
         assert!(args.contains("--permission-mode default"), "{args}");
 
-        let mut refused = link.open("session/c2").unwrap();
+        let mut refused = link.open(format!("session/{C2}")).unwrap();
         ask(
             &refused,
             serde_json::json!({ "op": "start", "id": "r2", "agent": "codex", "dir": dir, "permission_mode": "default" }),
@@ -304,6 +459,134 @@ fn a_start_runs_claude_in_the_permission_mode_it_names_and_codex_refuses_one() {
         assert!(
             matches!(reply(&mut refused).await, SessionReply::Failed { id, .. } if id == "r2")
         );
+    });
+    drop(endpoint);
+}
+
+#[test]
+fn a_new_session_whose_id_is_no_uuid_is_refused_and_runs_no_agent() {
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, APP_SERVER).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let endpoint = Endpoint::start(root, &codex);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let mut session = link.open("session/s1").unwrap();
+        let dir = root.to_string_lossy();
+        ask(
+            &session,
+            serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": dir }),
+        )
+        .await;
+        match reply(&mut session).await {
+            SessionReply::Failed { id, error } => {
+                assert_eq!(id, "r1");
+                assert!(error.contains("UUID"), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(listed(&link).await.is_empty());
+        // What this server does not serve yet is refused as such.
+        let mut later = link.open(format!("session/{S1}")).unwrap();
+        for (asked, request) in [
+            ("rename", serde_json::json!({ "op": "rename", "id": "r2", "name": "x" })),
+            ("forget", serde_json::json!({ "op": "forget", "id": "r2" })),
+            (
+                "scratch",
+                serde_json::json!({ "op": "start", "id": "r2", "agent": "codex", "dir": dir, "scratch": true }),
+            ),
+        ] {
+            ask(&later, request).await;
+            match reply(&mut later).await {
+                SessionReply::Failed { error, .. } => {
+                    assert!(error.contains("not served yet"), "{asked}: {error}")
+                }
+                other => panic!("{asked}: {other:?}"),
+            }
+        }
+    });
+    assert!(faked(root).is_empty());
+    drop(endpoint);
+}
+
+#[test]
+fn a_driven_session_opens_another_through_adroit_s_server_and_its_message_reaches_that_one_as_a_prompt()
+ {
+    let hosts = Hosts::new();
+    let root = hosts.0.path();
+    let codex = root.join("codex");
+    std::fs::write(&codex, APP_SERVER).unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let endpoint = Endpoint::start(root, &codex);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let link = link(root).await;
+        let mut session = link.open(format!("session/{A}")).unwrap();
+        let dir = root.to_string_lossy();
+        ask(
+            &session,
+            serde_json::json!({ "op": "start", "id": "r1", "agent": "codex", "dir": dir, "name": "alpha" }),
+        )
+        .await;
+        assert_eq!(
+            reply(&mut session).await,
+            SessionReply::Done { id: "r1".into() }
+        );
+
+        // Its agent is given Adroit's server and the credential it acts
+        // with, and its thread what every Adroit session is told.
+        let alpha = sent(root, "\"thread/start\"").await;
+        assert!(
+            alpha.args.contains("mcp_servers.adroit.command="),
+            "{}",
+            alpha.args
+        );
+        assert!(!alpha.args.contains("ADROIT_DELEGATION_TOKEN="), "{}", alpha.args);
+        let thread = alpha
+            .sent
+            .lines()
+            .find(|line| line.contains("\"thread/start\""))
+            .unwrap();
+        assert!(thread.contains("You run in Adroit"), "{thread}");
+
+        // The session it opens is driven too, and runs its first prompt.
+        let mut mcp = Mcp::start(root, &alpha.env);
+        let started = mcp.call(
+            "start_session",
+            serde_json::json!({ "prompt": "build the thing", "agent": "codex", "name": "beta" }),
+        );
+        assert_eq!(started["name"], "beta", "{started}");
+        let code = started["code"].as_str().unwrap().to_string();
+        sent(root, "build the thing").await;
+        let listed = listed(&link).await;
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        let alpha_listed = listed.iter().find(|session| session.id == A).unwrap();
+        let beta_listed = listed.iter().find(|session| session.id != A).unwrap();
+        // Delegation knows a driven session by the id its client chose.
+        assert_eq!(started["id"], beta_listed.id.as_str(), "{started}");
+        assert_eq!(beta_listed.name.as_deref(), Some("beta"));
+        assert!(beta_listed.running);
+        assert_eq!(beta_listed.code.as_deref(), Some(code.as_str()));
+        assert!(alpha_listed.code.is_some(), "{alpha_listed:?}");
+        assert_eq!(beta_listed.parent, alpha_listed.code, "{listed:?}");
+        assert_eq!(alpha_listed.parent, None);
+
+        // What alpha sends beta reaches beta's agent as a prompt of its own.
+        mcp.call(
+            "send",
+            serde_json::json!({ "to": code, "body": "the schema changed" }),
+        );
+        let beta = sent(root, "the schema changed").await;
+        let delivered = beta
+            .sent
+            .lines()
+            .find(|line| line.contains("the schema changed"))
+            .unwrap();
+        assert!(delivered.contains("\"turn/start\""), "{delivered}");
+        assert!(delivered.contains("[message] from alpha"), "{delivered}");
     });
     drop(endpoint);
 }

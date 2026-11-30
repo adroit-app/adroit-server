@@ -607,15 +607,20 @@ const CLAIM_AGAIN: Duration = Duration::from_secs(2);
 /// their agents' protocols, for as long as the future is polled; until the
 /// state can be claimed, try again now and then, as a terminal host of a build
 /// from before the work host still holds it. Only the work host that holds the
-/// claim drives sessions, so no two follow one keeper's drivers.
+/// claim drives sessions, so no two follow one keeper's drivers: the driven
+/// sessions are made ready before, for delegation to start sessions among
+/// them, and followed only once the claim is held.
 async fn delegation() {
+    let root = crate::delegation::app::root();
+    let sessions = crate::structured::start(root.clone()).await;
     let mut told = false;
     let _service = loop {
         match crate::delegation::service::Service::start(
-            &crate::delegation::app::root(),
+            &root,
             crate::daemon::daemon(),
             adroit_program(),
             crate::settings::try_load,
+            sessions.clone(),
         )
         .await
         {
@@ -629,10 +634,16 @@ async fn delegation() {
             }
         }
     };
-    match crate::structured::start().await {
-        Some(sessions) => crate::structured::serve(sessions).await,
-        None => std::future::pending::<()>().await,
+    let Some(sessions) = sessions else {
+        return std::future::pending::<()>().await;
+    };
+    if let Err(error) = sessions.resume().await {
+        tracing::warn!(%error, "cannot follow the sessions the keeper holds");
     }
+    tokio::join!(
+        crate::structured::serve(sessions.clone()),
+        sessions.clone().deliver()
+    );
 }
 
 /// Serve as the work host at `socket` until asked to stop: the work, read

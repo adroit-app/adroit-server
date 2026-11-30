@@ -34,7 +34,10 @@ pub type Incoming = mpsc::Receiver<Vec<u8>>;
 /// The client of a stream has gone.
 struct Gone;
 
+pub mod delegated;
 pub mod socket;
+
+use delegated::{Delegating, Kept, Recording};
 
 /// The prefix of a session driver's id in the keeper.
 const CHILD: &str = "session-";
@@ -49,12 +52,17 @@ pub const KEPT_EVENTS: usize = 20_000;
 /// How long a follower waits before attaching to its driver again.
 const FOLLOW_AGAIN: Duration = Duration::from_millis(500);
 
+/// How often the messages waiting for driven sessions are looked for.
+const DELIVER_EVERY: Duration = Duration::from_millis(500);
+
 struct Log {
     id: String,
     events: Mutex<VecDeque<SessionEvent>>,
     /// The agent and folder the session's driver was last started with.
     started: Mutex<Option<(String, String)>>,
     name: Mutex<Option<String>>,
+    /// Its record in delegation, the last its driver was started with.
+    kept: Mutex<Option<Kept>>,
     /// Its driver runs.
     running: AtomicBool,
     /// Told the session's id whenever how it stands changes.
@@ -72,6 +80,7 @@ impl Log {
             events: Mutex::new(VecDeque::new()),
             started: Mutex::new(None),
             name: Mutex::new(None),
+            kept: Mutex::new(None),
             running: AtomicBool::new(false),
             changed,
             told: broadcast::channel(1024).0,
@@ -228,6 +237,9 @@ pub struct Sessions {
     changed: broadcast::Sender<String>,
     /// Where what each session was started with is written.
     record: PathBuf,
+    /// Where the sessions are recorded for delegation; none to drive them
+    /// apart from it.
+    delegating: Option<Delegating>,
 }
 
 /// What a session was started with, as it is written beside the keeper.
@@ -237,10 +249,17 @@ struct Recorded {
     dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegation: Option<Kept>,
 }
 
 impl Sessions {
-    pub fn new(keeper: Client, program: PathBuf, agents: HashMap<String, PathBuf>) -> Arc<Self> {
+    pub fn new(
+        keeper: Client,
+        program: PathBuf,
+        agents: HashMap<String, PathBuf>,
+        delegating: Option<Delegating>,
+    ) -> Arc<Self> {
         let record = keeper
             .socket()
             .parent()
@@ -254,6 +273,7 @@ impl Sessions {
             starting: tokio::sync::Mutex::new(()),
             changed: broadcast::channel(1024).0,
             record,
+            delegating,
         })
     }
 
@@ -273,7 +293,16 @@ impl Sessions {
             .filter_map(|(id, log)| {
                 let (agent, dir) = log.started.lock().unwrap().clone()?;
                 let name = log.name.lock().unwrap().clone();
-                Some((id.clone(), Recorded { agent, dir, name }))
+                let delegation = log.kept.lock().unwrap().clone();
+                Some((
+                    id.clone(),
+                    Recorded {
+                        agent,
+                        dir,
+                        name,
+                        delegation,
+                    },
+                ))
             })
             .collect();
         if let Ok(text) = serde_json::to_vec_pretty(&recorded) {
@@ -321,18 +350,135 @@ impl Sessions {
     /// Follows every session driver the keeper holds, as after the server
     /// started again.
     pub async fn resume(self: &Arc<Self>) -> std::io::Result<()> {
-        for (id, recorded) in self.recorded() {
-            let log = self.log(&id);
-            *log.started.lock().unwrap() = Some((recorded.agent, recorded.dir));
-            *log.name.lock().unwrap() = recorded.name;
+        let recorded = self.recorded();
+        for (id, recorded) in &recorded {
+            let log = self.log(id);
+            *log.started.lock().unwrap() = Some((recorded.agent.clone(), recorded.dir.clone()));
+            *log.name.lock().unwrap() = recorded.name.clone();
+            *log.kept.lock().unwrap() = recorded.delegation.clone();
         }
+        let mut held = std::collections::HashSet::new();
         if let Answer::Children { children } = self.keeper.done(&Request::List).await? {
             for child in children {
                 if let Some(id) = child.id.strip_prefix(CHILD) {
+                    held.insert(id.to_string());
                     let log = self.log(id);
                     self.follow(id, log);
                 }
             }
+        }
+        // A driver the keeper no longer holds ended while no work host ran.
+        if let Some(delegating) = &self.delegating {
+            for (id, recorded) in recorded {
+                if let Some(kept) = recorded.delegation.filter(|_| !held.contains(&id)) {
+                    delegating.end(kept.id).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the delegation record of the session `log` is of, once its
+    /// driver ended for good.
+    async fn ended(&self, log: &Log) {
+        let kept = log.kept.lock().unwrap().clone();
+        if let (Some(delegating), Some(kept)) = (&self.delegating, kept) {
+            delegating.end(kept.id).await;
+        }
+    }
+
+    /// The id of the driven session delegation knows as `record`, when it is
+    /// one.
+    pub fn driven(&self, record: adroit_model::SessionId) -> Option<String> {
+        let logs = self.logs.lock().unwrap();
+        logs.iter()
+            .find(|(id, log)| id.parse() == Ok(record) && log.kept.lock().unwrap().is_some())
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Names the driven session `id` anew, in its log and its record.
+    pub async fn rename(&self, id: &str, name: &str) -> crate::delegation::Result<()> {
+        let log = self.log(id);
+        let kept = log.kept.lock().unwrap().clone();
+        if let (Some(delegating), Some(kept)) = (&self.delegating, kept) {
+            delegating.rename(kept.id, name.to_string()).await?;
+        }
+        *log.name.lock().unwrap() = Some(name.to_string());
+        self.remember();
+        log.tell();
+        Ok(())
+    }
+
+    /// Writes `request` to the driver of the session `id`.
+    async fn ask_driver(&self, id: &str, request: &SessionRequest) -> std::io::Result<()> {
+        let mut line = serde_json::to_vec(request).expect("a request serializes");
+        line.push(b'\n');
+        self.keeper.write(&format!("{CHILD}{id}"), &line).await
+    }
+
+    /// Stops the driver of the session `id`, which ends its record.
+    pub async fn stop(&self, id: &str) -> std::io::Result<()> {
+        let stop = SessionRequest::Stop {
+            id: format!("close-{id}"),
+        };
+        self.ask_driver(id, &stop).await
+    }
+
+    /// Hands each driven session the messages other sessions send it, as
+    /// prompts that follow the turn in flight, for as long as the future is
+    /// polled. Delegation tells no one of a message as it is sent, so the
+    /// records are read again every [`DELIVER_EVERY`].
+    pub async fn deliver(self: Arc<Self>) {
+        let Some(delegating) = &self.delegating else {
+            return std::future::pending().await;
+        };
+        let mut every = tokio::time::interval(DELIVER_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            every.tick().await;
+            let driven: Vec<(String, Kept)> = {
+                let logs = self.logs.lock().unwrap();
+                logs.iter()
+                    .filter(|(_, log)| log.running.load(Ordering::Relaxed))
+                    .filter(|(_, log)| {
+                        log.started
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|(agent, _)| delegated::delivered_by_prompts(agent))
+                    })
+                    .filter_map(|(id, log)| Some((id.clone(), log.kept.lock().unwrap().clone()?)))
+                    .collect()
+            };
+            for (id, kept) in driven {
+                if let Err(error) = self.hand(delegating, &id, &kept).await {
+                    tracing::warn!(session = %id, %error, "cannot hand a driven session its messages");
+                }
+            }
+        }
+    }
+
+    /// Hands the session `id` every message waiting for its record `kept`.
+    async fn hand(&self, delegating: &Delegating, id: &str, kept: &Kept) -> Result<(), String> {
+        while let Some((message, text)) = delegating
+            .next(kept.id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let prompt = SessionRequest::Prompt {
+                // A message handed twice is taken once.
+                id: format!("message-{message}"),
+                text,
+                delivery: Some(adroit_protocol::Delivery::FollowUp),
+                images: Vec::new(),
+            };
+            self.ask_driver(id, &prompt)
+                .await
+                .map_err(|error| format!("the session does not run: {error}"))?;
+            delegating
+                .delivered(message)
+                .await
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -352,6 +498,7 @@ impl Sessions {
     /// the driver ends.
     fn follow(self: &Arc<Self>, id: &str, log: Arc<Log>) {
         let (keeper, child) = (self.keeper.clone(), format!("{CHILD}{id}"));
+        let sessions = self.clone();
         log.set_running(true);
         tokio::spawn(async move {
             let mut at = 0;
@@ -363,10 +510,12 @@ impl Sessions {
                             // The log keeps what the driver said; the keeper
                             // need not.
                             let _ = keeper.ask(&Request::Forget { id: child }).await;
+                            sessions.ended(&log).await;
                             log.set_running(false);
                             return;
                         }
                         Ok(Followed::Gone) => {
+                            sessions.ended(&log).await;
                             log.set_running(false);
                             return;
                         }
@@ -424,6 +573,9 @@ impl Sessions {
                     let asked = Asked {
                         model: model.as_deref(),
                         permission_mode: permission_mode.as_deref(),
+                        // A name a client gives is the user's.
+                        name_given: log.name.lock().unwrap().is_some(),
+                        ..Asked::default()
                     };
                     let started = self.start(&id, &agent, &dir, asked, resume).await;
                     let reply = match started {
@@ -463,9 +615,7 @@ impl Sessions {
                         | SessionRequest::Stop { id } => id.clone(),
                         _ => unreachable!("matched above"),
                     };
-                    let mut line = serde_json::to_vec(&request).expect("a request serializes");
-                    line.push(b'\n');
-                    if let Err(error) = self.keeper.write(&format!("{CHILD}{id}"), &line).await {
+                    if let Err(error) = self.ask_driver(&id, &request).await {
                         let failed = SessionReply::Failed {
                             id: request_id,
                             error: format!("the session does not run: {error}"),
@@ -551,6 +701,7 @@ impl Sessions {
             }
             None => {}
         }
+        uuid_of(id)?;
         let mut args = vec![
             "driver".to_string(),
             agent.to_string(),
@@ -574,26 +725,121 @@ impl Sessions {
                 program.to_string_lossy().into_owned(),
             ]);
         }
-        self.keeper
+        let mut env = Vec::new();
+        let recorded = match self.record(&log, agent, dir, asked).await? {
+            Some(launch) => {
+                args.extend(launch.args);
+                env = launch.env;
+                Some(launch.kept)
+            }
+            None => None,
+        };
+        let spawned = self
+            .keeper
             .done(&Request::Spawn {
                 id: child,
                 program: self.program.clone(),
                 args,
-                env: Vec::new(),
+                env,
                 dir: PathBuf::from(dir),
             })
-            .await?;
+            .await;
+        if let Err(error) = spawned {
+            if let (Some(delegating), Some(kept)) = (&self.delegating, recorded) {
+                delegating.end(kept.id).await;
+            }
+            return Err(error);
+        }
+        if recorded.is_some() {
+            *log.kept.lock().unwrap() = recorded;
+        }
         *log.started.lock().unwrap() = Some((agent.into(), dir.into()));
         self.remember();
         self.follow(id, log);
         Ok(())
     }
+
+    /// Records the session `log` is of in delegation as its driver starts,
+    /// keeping the code it had; none for an agent delegation does not know.
+    async fn record(
+        &self,
+        log: &Log,
+        agent: &str,
+        dir: &str,
+        asked: Asked<'_>,
+    ) -> std::io::Result<Option<delegated::Launch>> {
+        let Some(delegating) = &self.delegating else {
+            return Ok(None);
+        };
+        let Some(known) = adroit_model::Agent::ALL
+            .into_iter()
+            .find(|known| known.key() == agent)
+        else {
+            return Ok(None);
+        };
+        let before = log.kept.lock().unwrap().clone();
+        let id = uuid_of(&log.id)?;
+        let name = log.name.lock().unwrap().clone().unwrap_or_else(|| {
+            let folder = std::path::Path::new(dir)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            adroit_model::naming::label_of(&folder).unwrap_or_else(|| agent.to_string())
+        });
+        let recording = Recording {
+            id,
+            agent: known,
+            dir: std::path::Path::new(dir),
+            name,
+            name_given: asked.name_given,
+            model: asked.model.map(str::to_string),
+            parent: asked
+                .parent
+                .or_else(|| before.as_ref().and_then(|kept| kept.parent)),
+        };
+        delegating
+            .record(recording)
+            .await
+            .map(Some)
+            .map_err(std::io::Error::other)
+    }
+
+    /// Starts the driven session `id` for another session, the delegation
+    /// record `parent`, and sends its agent `prompt` first: the record it
+    /// is kept by.
+    pub async fn open(self: &Arc<Self>, id: &str, opening: Opening<'_>) -> std::io::Result<Kept> {
+        let log = self.log(id);
+        *log.name.lock().unwrap() = Some(opening.name.to_string());
+        let asked = Asked {
+            model: opening.model,
+            permission_mode: opening.permission_mode,
+            parent: Some(opening.parent),
+            name_given: opening.name_given,
+        };
+        self.start(id, opening.agent, opening.dir, asked, None)
+            .await?;
+        let kept = log
+            .kept
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| std::io::Error::other("the session was not recorded"))?;
+        let prompt = SessionRequest::Prompt {
+            id: format!("opened-{id}"),
+            text: opening.prompt.to_string(),
+            delivery: None,
+            images: Vec::new(),
+        };
+        self.ask_driver(id, &prompt).await?;
+        Ok(kept)
+    }
 }
 
 /// The sessions this work host drives through their agents' protocols, their
-/// drivers kept by this instance's keeper: none when the keeper cannot be
-/// started, which leaves the rest of the work host as it is.
-pub async fn start() -> Option<Arc<Sessions>> {
+/// drivers kept by this instance's keeper and recorded for delegation at
+/// `root`: none when the keeper cannot be started, which leaves the rest of
+/// the work host as it is. No driver is followed before [`Sessions::resume`].
+pub async fn start(root: PathBuf) -> Option<Arc<Sessions>> {
     let keeper = match crate::keeping::ensure().await {
         Ok(keeper) => keeper,
         Err(error) => {
@@ -613,11 +859,13 @@ pub async fn start() -> Option<Arc<Sessions>> {
             agents.insert(agent.to_string(), PathBuf::from(program));
         }
     }
-    let sessions = Sessions::new(keeper, crate::work_host::adroit_program(), agents);
-    if let Err(error) = sessions.resume().await {
-        tracing::warn!(%error, "cannot follow the sessions the keeper holds");
-    }
-    Some(sessions)
+    let program = crate::work_host::adroit_program();
+    let delegating = Delegating {
+        root,
+        program: program.clone(),
+        environment: crate::environment::current(),
+    };
+    Some(Sessions::new(keeper, program, agents, Some(delegating)))
 }
 
 /// Serves `sessions` on their socket for as long as the future is polled.
@@ -641,6 +889,42 @@ pub async fn serve(sessions: Arc<Sessions>) {
 struct Asked<'a> {
     model: Option<&'a str>,
     permission_mode: Option<&'a str>,
+    /// The delegation record of the session that opens it.
+    parent: Option<adroit_model::SessionId>,
+    /// Whether a person gave its name.
+    name_given: bool,
+}
+
+/// What another session opens a driven session with.
+pub struct Opening<'a> {
+    pub agent: &'a str,
+    pub dir: &'a str,
+    pub name: &'a str,
+    pub name_given: bool,
+    pub model: Option<&'a str>,
+    pub permission_mode: Option<&'a str>,
+    pub parent: adroit_model::SessionId,
+    pub prompt: &'a str,
+}
+
+/// The answer to the request `id` asking for `what`, which this server does
+/// not serve yet.
+fn not_served(id: String, what: &str) -> SessionReply {
+    SessionReply::Failed {
+        id,
+        error: format!("{what} is not served yet"),
+    }
+}
+
+/// The session `id` names, which a new session's must: the UUID its client
+/// chose, which delegation knows it by.
+fn uuid_of(id: &str) -> std::io::Result<adroit_model::SessionId> {
+    id.parse().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("a new session's id is a UUID, not {id}"),
+        )
+    })
 }
 
 /// How following a driver ended.

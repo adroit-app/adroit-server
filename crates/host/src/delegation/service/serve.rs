@@ -380,7 +380,7 @@ pub(super) fn answer(value: impl serde::Serialize) -> Result<Value> {
 /// The oldest message waiting for `id`, and its sender. Work another session
 /// asks for is a request only while the user lets it ask and `requests` are
 /// on as it is handed over, whatever held as it was sent.
-pub(super) fn next_message(
+pub(crate) fn next_message(
     store: &mut Store,
     id: SessionId,
     requests: bool,

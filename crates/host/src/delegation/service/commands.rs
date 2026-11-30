@@ -89,6 +89,10 @@ pub(super) async fn rename(
     }
     let label = adroit_model::naming::label_of(&asked.name)
         .ok_or_else(|| Error::new(Code::Invalid, "the name holds no letters or digits"))?;
+    if let Some((sessions, driven)) = driven(context, caller) {
+        sessions.rename(&driven, &label).await?;
+        return answer(protocol::Renamed { name: label });
+    }
     let terminal = caller
         .terminal
         .ok_or_else(|| Error::new(Code::Refused, "the session has no terminal yet"))?;
@@ -119,6 +123,16 @@ const CLOSING: Duration = Duration::from_secs(1);
 /// answered: ending it at once would cut its agent off before the answer
 /// reached it, and the agent would show the call as failed.
 pub(super) async fn close(context: &Context, caller: &Session) -> Result<Value> {
+    if let Some((sessions, driven)) = driven(context, caller) {
+        // Its record ends as the driver does.
+        crate::environment::spawn(async move {
+            tokio::time::sleep(CLOSING).await;
+            if let Err(error) = sessions.stop(&driven).await {
+                tracing::warn!(session = %driven, %error, "cannot stop a driven session that closed itself");
+            }
+        });
+        return answer(protocol::Closing { closing: true });
+    }
     let terminal = caller
         .terminal
         .ok_or_else(|| Error::new(Code::Refused, "the session has no terminal yet"))?;
@@ -200,7 +214,7 @@ pub(super) async fn start(
     // one it names, else from the default.
     let chosen = crate::programs::starting(&settings, start.agent, start.profile.as_ref())
         .map_err(|error| Error::new(Code::Invalid, error))?;
-    let (agent, profile) = (chosen.agent(), chosen.profile);
+    let (agent, profile) = (chosen.agent(), chosen.profile.clone());
     context
         .models
         .lock()
@@ -217,6 +231,37 @@ pub(super) async fn start(
             Code::Invalid,
             "a base revision needs a new worktree (worktree: true)",
         ));
+    }
+    if let Some(sessions) = &context.sessions
+        && let Some(mode) = driven_mode(&start, &chosen)
+    {
+        let name = start
+            .name
+            .as_deref()
+            .and_then(adroit_model::naming::label_of)
+            .unwrap_or_else(|| adroit_model::naming::label_from(&prompt));
+        let id = adroit_model::SessionId::new().to_string();
+        let dir_text = dir.to_string_lossy();
+        let opening = crate::structured::Opening {
+            agent: agent.key(),
+            dir: &dir_text,
+            name: &name,
+            name_given: start.name.is_some(),
+            model: start.model.as_deref(),
+            permission_mode: mode.as_deref(),
+            parent: caller.id,
+            prompt: &prompt,
+        };
+        let kept = sessions
+            .open(&id, opening)
+            .await
+            .map_err(|error| Error::new(Code::Storage, error.to_string()))?;
+        return answer(protocol::Started {
+            id: kept.id,
+            code: kept.code,
+            name,
+            dir,
+        });
     }
     let listed = context.daemon.sessions().await.map_err(Error::storage)?;
     let request = crate::execution::StartRequest {
@@ -256,6 +301,42 @@ pub(super) async fn start(
         name: started.name,
         dir: started.dir,
     })
+}
+
+/// The work host's driven session the caller is, when it is one.
+fn driven(
+    context: &Context,
+    caller: &Session,
+) -> Option<(std::sync::Arc<crate::structured::Sessions>, String)> {
+    let sessions = context.sessions.clone()?;
+    let driven = sessions.driven(caller.id)?;
+    Some((sessions, driven))
+}
+
+/// The permission mode a session `start` asks for runs in when it is driven,
+/// none for the user's own; none at all when only a session in a terminal
+/// can be started as asked: in a new worktree, from a profile of a login of
+/// its own, which a driver does not run in, or with permissions a driver
+/// cannot give its agent.
+fn driven_mode(
+    start: &protocol::Start,
+    chosen: &adroit_agents::AgentContext,
+) -> Option<Option<String>> {
+    use adroit_model::{AgentPermissions, CustomPermissions};
+    if start.worktree || chosen.home.is_some() {
+        return None;
+    }
+    match (chosen.agent(), start.permissions.as_ref()) {
+        (_, None | Some(AgentPermissions::Default)) => Some(None),
+        (adroit_model::Agent::Claude, Some(AgentPermissions::Custom(custom))) => match &**custom {
+            CustomPermissions::Claude {
+                permission_mode,
+                disallowed_tools,
+            } if disallowed_tools.is_empty() => Some(Some(permission_mode.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The sessions that have not ended, narrowed as `filter` asks.

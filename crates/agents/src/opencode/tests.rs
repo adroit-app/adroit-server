@@ -510,3 +510,18 @@ fn adroit_s_tools_and_the_profile_s_rules_beat_any_document_s_rules_for_the_agen
         }
     }
 }
+
+#[test]
+fn an_opencode_started_apart_from_a_launch_is_handed_its_fragments_in_its_configuration_variable() {
+    let args = [
+        config_args(json!({"mcp": {"servers": {"adroit": {"type": "local"}}}})),
+        config_args(json!({"instructions": ["/told.md"]})),
+    ]
+    .concat();
+    let (name, value) = config_variable(args).unwrap();
+    assert_eq!(name, CONFIG);
+    let config: Value = serde_json::from_str(&value).unwrap();
+    assert_eq!(config["mcp"]["servers"]["adroit"]["type"], "local");
+    assert_eq!(config["instructions"], json!(["/told.md"]));
+    assert_eq!(config_variable(Vec::new()), None);
+}
